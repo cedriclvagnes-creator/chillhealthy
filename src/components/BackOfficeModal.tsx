@@ -233,6 +233,7 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
   const [orderToDelete, setOrderToDelete] = useState<MealRedemption | null>(null);
   const [deletionReasonInput, setDeletionReasonInput] = useState<string>('Kitchen maintenance / Customer requested schedule cancellation. Restored quota to package balance.');
   const [refundSearch, setRefundSearch] = useState<string>('');
+  const [pendingPlanSelectionByPhone, setPendingPlanSelectionByPhone] = useState<Record<string, string>>({});
 
   // Local editable copy of Site Settings
   const [formSettings, setFormSettings] = useState<SiteSettings>({ ...siteSettings });
@@ -6455,8 +6456,33 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                       });
 
                       const unconfirmedMembersList = activeMembersList.filter(
-                        (m) => m.activePackage && m.activePackage.adminConfirmed === false
+                        (m) => !m.activePackage || m.activePackage.adminConfirmed === false
                       );
+
+                      const defaultPlan: MealPlan =
+                        packages.find((p) => p.id === 'duo-2-person') ||
+                        packages[0] || {
+                          id: 'duo-2-person',
+                          title: '2-Person Duo Meal Plan',
+                          titleZh: '双人餐食配套',
+                          tagline: 'Balanced duo meal subscription',
+                          taglineZh: '双人均衡健康餐配套',
+                          persons: 2,
+                          days: 20,
+                          validityDays: 30,
+                          mealsTotal: 20,
+                          mealsPerDay: 1,
+                          deliveryAddressesMax: 2,
+                          pricePerMeal: 19.9,
+                          totalPrice: 398,
+                          bestFor: 'Couples & working partners',
+                          bestForZh: '情侣与双人家庭',
+                          features: [],
+                          featuresZh: [],
+                          deliveryFrequency: 'Mon-Fri',
+                          deliveryFrequencyZh: '周一至周五',
+                          color: 'emerald',
+                        };
 
                       const combinedPending = [
                         ...pendingPackageOrders,
@@ -6467,28 +6493,38 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                               (p) => cleanMPhone && (p.memberPhone || '').replace(/\D/g, '') === cleanMPhone
                             );
                           })
-                          .map((m) => ({
-                            id: `sub-${m.phone}`,
-                            orderNumber: m.activePackage?.signupOrderNo || `SUB-${m.phone}`,
-                            orderType: 'Package Subscription' as const,
-                            memberId: m.id,
-                            memberName: m.name,
-                            memberPhone: m.phone,
-                            deliveryDate: m.activePackage?.purchasedDate || getTodayStr(),
-                            deliverySlot: m.activePackage?.deliverySlot || 'Lunch (10:00 AM – 2:00 PM)',
-                            deliveryAddress: m.address,
-                            area: m.area,
-                            postalCode: m.postalCode,
-                            mealId: m.activePackage?.planId || 'duo-2-person',
-                            mealName: m.activePackage?.planName || '2-Person Duo Meal Plan',
-                            mealNameZh: m.activePackage?.planNameZh || '双人餐食配套',
-                            mealImage: 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=800&q=80',
-                            quantity: 1,
-                            status: 'Pending' as const,
-                            createdAt: getTodayStr(),
-                            autoReplySent: false,
-                            adminConfirmed: false,
-                          })),
+                          .map((m) => {
+                            const cleanMPhone = (m.phone || '').replace(/\D/g, '');
+                            const selectedPlanId =
+                              pendingPlanSelectionByPhone[cleanMPhone] ||
+                              m.activePackage?.planId ||
+                              defaultPlan.id;
+                            const chosenPlan =
+                              packages.find((p) => p.id === selectedPlanId) || defaultPlan;
+
+                            return {
+                              id: `sub-${m.phone}`,
+                              orderNumber: m.activePackage?.signupOrderNo || `REG-${cleanMPhone.slice(-6) || m.id}`,
+                              orderType: 'Package Subscription' as const,
+                              memberId: m.id,
+                              memberName: m.name,
+                              memberPhone: m.phone,
+                              deliveryDate: m.activePackage?.purchasedDate || getTodayStr(),
+                              deliverySlot: m.activePackage?.deliverySlot || 'Lunch (10:00 AM – 2:00 PM)',
+                              deliveryAddress: m.address,
+                              area: m.area,
+                              postalCode: m.postalCode,
+                              mealId: m.activePackage?.planId || chosenPlan.id,
+                              mealName: m.activePackage?.planName || chosenPlan.title,
+                              mealNameZh: m.activePackage?.planNameZh || chosenPlan.titleZh,
+                              mealImage: 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=800&q=80',
+                              quantity: 1,
+                              status: 'Pending' as const,
+                              createdAt: m.registeredAt || getTodayStr(),
+                              autoReplySent: false,
+                              adminConfirmed: false,
+                            };
+                          }),
                       ];
 
                       if (combinedPending.length === 0) {
@@ -6556,57 +6592,73 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                               const matchedMember = members.find(
                                 (m) => (cleanPkgPhone && (m.phone || '').replace(/\D/g, '') === cleanPkgPhone) || m.id === pkgOrder.memberId
                               );
+                              const isNewRegistrationOnly = !matchedMember?.activePackage && String(pkgOrder.id || '').startsWith('sub-');
+                              const selectedPlanId =
+                                pendingPlanSelectionByPhone[cleanPkgPhone] ||
+                                matchedMember?.activePackage?.planId ||
+                                pkgOrder.mealId ||
+                                defaultPlan.id;
+                              const chosenPlan =
+                                packages.find((p) => p.id === selectedPlanId) || defaultPlan;
 
                               const handleConfirmPackage = () => {
                                 const memberToUpdate = matchedMember || members.find(
                                   (m) => (cleanPkgPhone && (m.phone || '').replace(/\D/g, '') === cleanPkgPhone) || m.id === pkgOrder.memberId
                                 );
 
+                                const planTotalMeals = Number(chosenPlan.mealsTotal || 20);
+                                const planValidityDays = Number(chosenPlan.validityDays || 30);
+
                                 if (memberToUpdate && onUpdateMemberAccount) {
+                                  const existingPkg = memberToUpdate.activePackage;
+                                  const hasCustomPlanChoice = Boolean(pendingPlanSelectionByPhone[cleanPkgPhone]);
                                   const updated = {
                                     ...memberToUpdate,
-                                    activePackage: memberToUpdate.activePackage ? {
-                                      ...memberToUpdate.activePackage,
+                                    activePackage: existingPkg && !hasCustomPlanChoice ? {
+                                      ...existingPkg,
                                       adminConfirmed: true,
                                       adminConfirmedAt: new Date().toISOString(),
                                     } : {
-                                      planId: pkgOrder.mealId || 'duo-2-person',
-                                      planName: pkgOrder.mealName || '2-Person Duo Meal Plan',
-                                      planNameZh: pkgOrder.mealNameZh || '双人餐食配套',
-                                      totalMeals: 20,
-                                      remainingMeals: 20,
-                                      purchasedDate: pkgOrder.deliveryDate || getTodayStr(),
-                                      expiryDate: '',
-                                      validityDays: 30,
-                                      isActivated: false,
+                                      planId: chosenPlan.id,
+                                      planName: chosenPlan.title,
+                                      planNameZh: chosenPlan.titleZh,
+                                      totalMeals: planTotalMeals,
+                                      remainingMeals: existingPkg && !hasCustomPlanChoice ? existingPkg.remainingMeals : planTotalMeals,
+                                      purchasedDate: existingPkg?.purchasedDate || pkgOrder.deliveryDate || getTodayStr(),
+                                      expiryDate: existingPkg?.expiryDate || '',
+                                      validityDays: planValidityDays,
+                                      isActivated: existingPkg?.isActivated || false,
                                       adminConfirmed: true,
                                       adminConfirmedAt: new Date().toISOString(),
                                       signupOrderNo: orderNo,
-                                      deliverySlot: pkgOrder.deliverySlot || 'Lunch (10:00 AM – 2:00 PM)',
+                                      deliverySlot: existingPkg?.deliverySlot || pkgOrder.deliverySlot || 'Lunch (10:00 AM – 2:00 PM)',
                                       isBurned: false,
-                                      price: 398,
+                                      price: Number(chosenPlan.totalPrice || 398),
                                     },
                                   };
                                   onUpdateMemberAccount(updated);
                                 }
-                                if (onUpdateRedemptionOrder) {
+                                if (onUpdateRedemptionOrder && !String(pkgOrder.id || '').startsWith('sub-')) {
                                   onUpdateRedemptionOrder({
                                     ...pkgOrder,
+                                    mealId: chosenPlan.id,
+                                    mealName: chosenPlan.title,
+                                    mealNameZh: chosenPlan.titleZh,
                                     adminConfirmed: true,
                                     status: 'Delivered',
                                   });
                                 }
                                 triggerToast(
                                   language === 'en'
-                                    ? `✓ Confirmed Order #${orderNo}! Removed from awaiting list; ${pkgOrder.memberName} can now redeem meals.`
-                                    : `✓ 已确认开通订单 #${orderNo}！已从待确认列表移除，客户 ${pkgOrder.memberName} 现已可在前台选餐。`
+                                    ? `✓ Confirmed #${orderNo} (${chosenPlan.title})! ${pkgOrder.memberName} can now redeem meals.`
+                                    : `✓ 已确认开通 #${orderNo} (${chosenPlan.titleZh || chosenPlan.title})！客户 ${pkgOrder.memberName} 现已可在前台选餐。`
                                 );
                               };
 
                               const customerWaText = encodeURIComponent(
                                 `Hi ${pkgOrder.memberName}! 👋\n\n` +
                                 `Great news from *CHILL Healthy 潮轻食*! 🍱\n` +
-                                `Your package subscription order *#${orderNo}* (${pkgOrder.mealNameZh || pkgOrder.mealName}) has been officially *CONFIRMED & ACTIVATED* by admin! 🎉\n\n` +
+                                `Your package subscription order *#${orderNo}* (${chosenPlan.titleZh || chosenPlan.title}) has been officially *CONFIRMED & ACTIVATED* by admin! 🎉\n\n` +
                                 `You can now log into your Member Portal at *chill-healthy.com* (Login ID: ${pkgOrder.memberPhone}) to redeem your daily meals and select delivery dates.\n\n` +
                                 `Delivery Slot: ${pkgOrder.deliverySlot}\n` +
                                 `Address: ${pkgOrder.deliveryAddress}, ${pkgOrder.area} (${pkgOrder.postalCode})\n\n` +
@@ -6623,16 +6675,16 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                     <div className="flex items-start justify-between gap-2 border-b border-stone-100 pb-2.5">
                                       <div>
                                         <h5 className="font-heading font-black text-sm sm:text-base text-stone-900 leading-tight">
-                                          {pkgOrder.mealName || '2-Person Duo Meal Plan'}
+                                          {chosenPlan.title || pkgOrder.mealName || '2-Person Duo Meal Plan'}
                                         </h5>
-                                        {pkgOrder.mealNameZh && (
+                                        {(chosenPlan.titleZh || pkgOrder.mealNameZh) && (
                                           <p className="text-xs font-bold text-emerald-800">
-                                            ({pkgOrder.mealNameZh})
+                                            ({chosenPlan.titleZh || pkgOrder.mealNameZh})
                                           </p>
                                         )}
                                         <div className="flex items-center gap-1.5 mt-1">
                                           <span className="text-[10px] font-bold text-stone-500 uppercase">
-                                            Order No:
+                                            {isNewRegistrationOnly ? 'Reg ID:' : 'Order No:'}
                                           </span>
                                           <span className="font-mono font-black text-xs text-stone-900 bg-stone-100 px-2 py-0.5 rounded border border-stone-200">
                                             #{orderNo}
@@ -6652,8 +6704,14 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                       </div>
 
                                       <div className="text-right flex flex-col items-end gap-1">
-                                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-100 text-purple-900 border border-purple-200">
-                                          Package Subscription
+                                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                                          isNewRegistrationOnly
+                                            ? 'bg-blue-100 text-blue-900 border-blue-200'
+                                            : 'bg-purple-100 text-purple-900 border-purple-200'
+                                        }`}>
+                                          {isNewRegistrationOnly
+                                            ? (language === 'en' ? 'New Member Registration' : '新注册会员 (待开通配套)')
+                                            : 'Package Subscription'}
                                         </span>
                                         <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 flex items-center gap-1">
                                           <Clock className="w-3 h-3 text-amber-700 animate-spin" />
@@ -6663,7 +6721,7 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                     </div>
 
                                     {/* Customer & Delivery Address Details */}
-                                    <div className="text-xs space-y-1 bg-stone-50/80 p-3 rounded-2xl border border-stone-200">
+                                    <div className="text-xs space-y-1.5 bg-stone-50/80 p-3 rounded-2xl border border-stone-200">
                                       <p className="font-bold text-stone-900 flex items-center gap-1.5">
                                         <span className="text-stone-500 font-normal">Customer:</span>
                                         <span className="text-base text-stone-900 font-extrabold">{pkgOrder.memberName}</span>
@@ -6686,9 +6744,32 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                         </span>
                                       </p>
 
+                                      <div className="pt-1.5">
+                                        <label className="block text-[10px] font-extrabold uppercase tracking-wider text-stone-500 mb-1">
+                                          {language === 'en' ? 'Package to Confirm & Activate:' : '选择要确认开通的套餐:'}
+                                        </label>
+                                        <select
+                                          value={selectedPlanId}
+                                          onChange={(e) => {
+                                            const val = e.target.value;
+                                            setPendingPlanSelectionByPhone((prev) => ({
+                                              ...prev,
+                                              [cleanPkgPhone]: val,
+                                            }));
+                                          }}
+                                          className="w-full px-2.5 py-1.5 rounded-xl bg-white border border-amber-300 text-xs font-bold text-stone-900 focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                                        >
+                                          {packages.map((p) => (
+                                            <option key={p.id} value={p.id}>
+                                              {p.title} ({p.titleZh}) — {p.mealsTotal} Meals · RM {p.totalPrice}
+                                            </option>
+                                          ))}
+                                        </select>
+                                      </div>
+
                                       <div className="flex flex-wrap items-center gap-2 pt-1">
                                         <span className="text-[11px] font-bold bg-emerald-50 text-emerald-800 px-2 py-0.5 rounded-md border border-emerald-200">
-                                          📅 20-Day Plan
+                                          📅 {chosenPlan.mealsTotal || 20} Meals ({chosenPlan.validityDays || 30} Days)
                                         </span>
                                         <span className="text-[11px] font-bold bg-amber-50 text-amber-800 px-2 py-0.5 rounded-md border border-amber-200">
                                           ⏰ {pkgOrder.deliverySlot || 'Lunch (10:00 AM – 2:00 PM)'}
@@ -6902,7 +6983,7 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                         {mem.activePackage ? mem.activePackage.planName : 'No Active Plan'}
                                       </span>
                                     </div>
-                                    {mem.activePackage && (
+                                    {mem.activePackage ? (
                                       <div className="space-y-1 pt-1 border-t border-emerald-100 text-[11px]">
                                         <div className="flex justify-between items-center text-stone-500">
                                           <span>Purchased: {mem.activePackage.purchasedDate || 'Recent'}</span>
@@ -6961,6 +7042,82 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                             </button>
                                           </div>
                                         )}
+                                      </div>
+                                    ) : (
+                                      <div className="mt-2 p-2.5 rounded-xl bg-amber-100/90 border border-amber-300 text-amber-950 text-[11px] space-y-2">
+                                        <div className="flex items-center justify-between">
+                                          <span className="font-bold flex items-center gap-1 text-amber-900">
+                                            <Clock className="w-3.5 h-3.5 text-amber-700 animate-spin" />
+                                            <span>{language === 'en' ? 'New Registration · Awaiting Package' : '新注册会员 · 待开通套餐'}</span>
+                                          </span>
+                                        </div>
+                                        <select
+                                          value={
+                                            pendingPlanSelectionByPhone[(mem.phone || '').replace(/\D/g, '')] ||
+                                            packages[0]?.id ||
+                                            'duo-2-person'
+                                          }
+                                          onChange={(e) => {
+                                            const cleanP = (mem.phone || '').replace(/\D/g, '');
+                                            setPendingPlanSelectionByPhone((prev) => ({
+                                              ...prev,
+                                              [cleanP]: e.target.value,
+                                            }));
+                                          }}
+                                          className="w-full px-2 py-1 rounded-lg bg-white border border-amber-300 text-[11px] font-bold text-stone-900"
+                                        >
+                                          {packages.map((p) => (
+                                            <option key={p.id} value={p.id}>
+                                              {p.title} ({p.mealsTotal} Meals · RM {p.totalPrice})
+                                            </option>
+                                          ))}
+                                        </select>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            if (onUpdateMemberAccount) {
+                                              const cleanP = (mem.phone || '').replace(/\D/g, '');
+                                              const selId =
+                                                pendingPlanSelectionByPhone[cleanP] ||
+                                                packages[0]?.id ||
+                                                'duo-2-person';
+                                              const chosen =
+                                                packages.find((p) => p.id === selId) ||
+                                                packages[0];
+                                              const planTitle = chosen?.title || '2-Person Duo Meal Plan';
+                                              const planTitleZh = chosen?.titleZh || '双人餐食配套';
+                                              const planMeals = Number(chosen?.mealsTotal || 20);
+                                              const planValidity = Number(chosen?.validityDays || 30);
+                                              const planPrice = Number(chosen?.totalPrice || 398);
+                                              const updated = {
+                                                ...mem,
+                                                activePackage: {
+                                                  planId: chosen?.id || 'duo-2-person',
+                                                  planName: planTitle,
+                                                  planNameZh: planTitleZh,
+                                                  totalMeals: planMeals,
+                                                  remainingMeals: planMeals,
+                                                  purchasedDate: getTodayStr(),
+                                                  expiryDate: '',
+                                                  validityDays: planValidity,
+                                                  isActivated: false,
+                                                  adminConfirmed: true,
+                                                  adminConfirmedAt: new Date().toISOString(),
+                                                  signupOrderNo: `REG-${cleanP.slice(-6) || mem.id}`,
+                                                  deliverySlot: 'Lunch (10:00 AM – 2:00 PM)',
+                                                  isBurned: false,
+                                                  price: planPrice,
+                                                },
+                                              };
+                                              onUpdateMemberAccount(updated);
+                                              triggerToast(`✓ Confirmed & Activated ${planTitle} for ${mem.name}!`);
+                                            }
+                                          }}
+                                          className="w-full py-1.5 px-2 bg-emerald-700 hover:bg-emerald-800 text-white font-extrabold text-[10px] rounded-lg shadow-xs flex items-center justify-center gap-1 cursor-pointer"
+                                        >
+                                          <CheckCircle className="w-3 h-3" />
+                                          <span>{language === 'en' ? 'Confirm & Allow Meal Redemption' : '确认开通配套 (开通选餐权限)'}</span>
+                                        </button>
                                       </div>
                                     )}
                                     {mem.lastExpiredPackage && !mem.lastExpiredPackage.isRevived && mem.lastExpiredPackage.unredeemedMeals > 0 && (

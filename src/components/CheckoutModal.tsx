@@ -260,22 +260,21 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const isPlanPriceEligible = planPrice >= MIN_REFERRAL_PLAN_PRICE;
   const isReferralEligible = Boolean(appliedReferralMember) && isNewAccount && isPlanPriceEligible;
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const processOrderSubmission = (): boolean => {
     if (!name || !phone || !address || !area || !postalCode) {
       alert(
         language === 'en'
           ? 'Please complete all required fields (Name, Phone, Street Address, Area, and Postal Code).'
           : '请完整填写所有必填配送信息（姓名、手机号、详细街道大厦地址、区域及邮区编号）。'
       );
-      return;
+      return false;
     }
 
     const phoneErr = getMalaysianPhoneError(phone, language);
     if (phoneErr) {
       setPhoneError(phoneErr);
       alert(phoneErr);
-      return;
+      return false;
     }
     const cleanPhone = normalizeMalaysianPhone(phone);
 
@@ -290,7 +289,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             ? `🇲🇾 提示：${deliveryDate} 为马来西亚银行法定公假（${hol.nameZh}），后厨暂停配送。请选择其他工作日。`
             : `⚠️ 提示：所选日期 (${deliveryDate}) 后厨已暂停配送，请选择其他日期。`
       );
-      return;
+      return false;
     }
 
     // Generate unique order number (format CH-YYMMDD-XXXX e.g. CH-261006-8492)
@@ -442,6 +441,12 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     }
 
     setOrderSuccess(true);
+    return true;
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    processOrderSubmission();
   };
 
   const handleFinish = () => {
@@ -1411,10 +1416,16 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 <div className="mt-3">
                   <DuitNowPaymentCard
                     amount={grandTotal}
-                    orderId="NEW-CHECKOUT"
+                    orderId={orderId || 'NEW-CHECKOUT'}
                     language={language}
                     whatsappNumber="60126189919"
                     siteSettings={siteSettings}
+                    onBeforeWhatsAppClick={() => {
+                      if (!orderSuccess) {
+                        return processOrderSubmission();
+                      }
+                      return true;
+                    }}
                   />
                   <div className="mt-2.5 p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-start gap-2">
                     <span className="text-base shrink-0">⚠️</span>

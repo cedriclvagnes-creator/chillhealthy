@@ -772,6 +772,120 @@ function getSyncEndpoints(): string[] {
 }
 
 /**
+ * Derives an activePackage object from a 'Package Subscription' MealRedemption order.
+ */
+export function deriveActivePackageFromRedemption(
+  r: MealRedemption
+): NonNullable<MemberAccount['activePackage']> {
+  const daysMatch =
+    (r.deliveryDate || '').match(/(\d+)\s*-?\s*(?:Day|Meal)/i) ||
+    (r.mealName || '').match(/(\d+)\s*-?\s*(?:Day|Meal)/i);
+  const parsedDays = daysMatch ? Number(daysMatch[1]) : 20;
+  const totalMeals = parsedDays >= 5 ? parsedDays : 20;
+  const validityDays = totalMeals <= 5 ? 7 : totalMeals <= 10 ? 15 : 30;
+  const purchasedDate = (r.createdAt || new Date().toISOString()).split('T')[0];
+  const expiryDate = new Date(Date.now() + 45 * 86400000).toISOString().split('T')[0];
+
+  return {
+    planId: r.mealId || 'plan-20',
+    planName: r.mealName || `${totalMeals}-Day Meal Plan`,
+    planNameZh: r.mealNameZh || r.mealName || '健康餐饮配套',
+    totalMeals,
+    remainingMeals: totalMeals,
+    purchasedDate,
+    expiryDate,
+    validityDays,
+    isActivated: false,
+    adminConfirmed: Boolean(r.adminConfirmed || r.status === 'Confirmed'),
+    signupOrderNo: r.orderNumber || r.id,
+    deliverySlot: r.deliverySlot || 'Lunch (10:00 AM – 2:00 PM)',
+    isBurned: false,
+    price: r.totalAmount || 398,
+  };
+}
+
+/**
+ * Reconciles members from redemptions so that any customer who placed an order (especially a 'Package Subscription')
+ * always has a corresponding MemberAccount in `members` with `activePackage` populated.
+ */
+export function reconcileMembersFromRedemptions(
+  members: MemberAccount[],
+  redemptions: MealRedemption[],
+  deletedMemberIds?: string[]
+): MemberAccount[] {
+  const cleanMembers = filterOutDeletedMembers(members || [], deletedMemberIds);
+  const deletedSet = new Set(
+    (deletedMemberIds || []).flatMap((id) => {
+      const norm = normalizeMalaysianPhone(id);
+      return norm ? [id.toLowerCase(), norm] : [id.toLowerCase()];
+    })
+  );
+
+  const memberByKey = new Map<string, MemberAccount>();
+  for (const m of cleanMembers) {
+    const key = getMemberCanonicalKey(m);
+    if (key) memberByKey.set(key, m);
+  }
+
+  for (const r of redemptions || []) {
+    if (!r || !r.memberPhone) continue;
+    if (isLegacyDeletedRedemption(r)) continue;
+    const normPhone = normalizeMalaysianPhone(r.memberPhone);
+    if (!normPhone || normPhone.length < 9) continue;
+    if (deletedSet.has(normPhone) || (r.memberId && deletedSet.has(r.memberId.toLowerCase()))) {
+      continue;
+    }
+
+    const existing = memberByKey.get(normPhone);
+    if (!existing) {
+      const nowIso = new Date().toISOString();
+      const isPkgOrder = r.orderType === 'Package Subscription';
+      const autoMember: MemberAccount = {
+        id: normPhone,
+        memberNumber: normPhone,
+        name: r.memberName || 'Registered Member',
+        email: `${normPhone}@customer.chill-healthy.com`,
+        phone: normPhone,
+        password: '123456',
+        address: r.deliveryAddress || '',
+        area: r.area || '',
+        postalCode: r.postalCode || '',
+        activeAddressSlot: 1,
+        registeredAt: r.createdAt || nowIso,
+        updatedAt: r.createdAt || nowIso,
+        activePackage: isPkgOrder ? deriveActivePackageFromRedemption(r) : null,
+        creditsHistory: isPkgOrder
+          ? [
+              {
+                id: `cr-${r.id || Date.now()}`,
+                date: (r.createdAt || nowIso).split('T')[0],
+                type: 'purchase',
+                amount: deriveActivePackageFromRedemption(r).totalMeals,
+                note: `Online purchase: ${r.mealName || 'Meal Plan'} [#${r.orderNumber || r.id}]`,
+              },
+            ]
+          : [],
+      };
+      if (!isLegacyDeletedSeedAccount(autoMember)) {
+        memberByKey.set(normPhone, autoMember);
+      }
+    } else if (r.orderType === 'Package Subscription' && !existing.activePackage) {
+      const derivedPkg = deriveActivePackageFromRedemption(r);
+      memberByKey.set(normPhone, {
+        ...existing,
+        name: existing.name && existing.name !== 'New Member' ? existing.name : r.memberName || existing.name,
+        address: existing.address || r.deliveryAddress || '',
+        area: existing.area || r.area || '',
+        postalCode: existing.postalCode || r.postalCode || '',
+        activePackage: derivedPkg,
+      });
+    }
+  }
+
+  return Array.from(memberByKey.values());
+}
+
+/**
  * Merges multiple SyncStorePayload snapshots from Supabase, local, and peer live/dev servers into a single authoritative store.
  */
 export function mergeSyncPayloads(stores: SyncStorePayload[]): SyncStorePayload | null {
@@ -897,8 +1011,14 @@ export function mergeSyncPayloads(stores: SyncStorePayload[]): SyncStorePayload 
       .find((s) => Array.isArray(s.menuItems) && s.menuItems.length > 0)?.menuItems ||
     latest.menuItems;
 
-  const reconciledRedemptions = reconcileRedemptionsFromMembers(
+  const reconciledMembers = reconcileMembersFromRedemptions(
     mergedMembers,
+    Array.from(redemptionMap.values()),
+    combinedDeletedMemberIds
+  );
+
+  const reconciledRedemptions = reconcileRedemptionsFromMembers(
+    reconciledMembers,
     Array.from(redemptionMap.values()),
     combinedDeletedRedemptionIds,
     mergedMenuItems
@@ -909,7 +1029,7 @@ export function mergeSyncPayloads(stores: SyncStorePayload[]): SyncStorePayload 
     siteSettings: mergedSiteSettings,
     packages: mergedPackages,
     menuItems: mergedMenuItems,
-    members: mergedMembers,
+    members: reconciledMembers,
     deletedMemberIds: combinedDeletedMemberIds,
     redemptions: reconciledRedemptions,
     deletedRedemptionIds: combinedDeletedRedemptionIds,
@@ -1193,6 +1313,8 @@ export async function pushSyncToServer(payload: SyncStorePayload): Promise<SyncS
   });
 
   const postToEndpoint = async (url: string, attempt = 1): Promise<SyncStorePayload | null> => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 2500) : null;
     try {
       const response = await fetch(url, {
         method: 'POST',
@@ -1200,13 +1322,18 @@ export async function pushSyncToServer(payload: SyncStorePayload): Promise<SyncS
           'Content-Type': 'application/json',
         },
         body: bodyStr,
+        ...(controller ? { signal: controller.signal } : {}),
       });
+      if (timer) clearTimeout(timer);
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) return null;
       const data = await response.json();
       return data?.store || null;
     } catch {
+      if (timer) clearTimeout(timer);
       if (attempt < 2 && url === '/api/sync') {
-        await new Promise((r) => setTimeout(r, 600));
+        await new Promise((r) => setTimeout(r, 400));
         return postToEndpoint(url, attempt + 1);
       }
       return null;
@@ -1230,11 +1357,13 @@ export async function pushSyncToServer(payload: SyncStorePayload): Promise<SyncS
  * Fetch the latest authoritative store from Firebase Firestore (`app_sync_data`),
  * Supabase (`app_sync_data`), and the Express server.
  */
-export async function fetchSyncFromServer(): Promise<SyncStorePayload | null> {
+export async function fetchSyncFromServer(includeCloudDocs = false): Promise<SyncStorePayload | null> {
   const endpoints = getSyncEndpoints();
   const ts = Date.now();
 
   const fetchEndpoint = async (url: string): Promise<SyncStorePayload | null> => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 2500) : null;
     try {
       const response = await fetch(`${url}?t=${ts}`, {
         method: 'GET',
@@ -1242,16 +1371,22 @@ export async function fetchSyncFromServer(): Promise<SyncStorePayload | null> {
           'Cache-Control': 'no-cache, no-store, must-revalidate',
           Pragma: 'no-cache',
         },
+        ...(controller ? { signal: controller.signal } : {}),
       });
+      if (timer) clearTimeout(timer);
       if (!response.ok) return null;
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) return null;
       const store: SyncStorePayload = await response.json();
       return store;
     } catch {
+      if (timer) clearTimeout(timer);
       return null;
     }
   };
 
   const fetchFirebaseGlobal = async (): Promise<SyncStorePayload | null> => {
+    if (!includeCloudDocs) return null;
     try {
       const [globalRow, qrRow] = await Promise.all([
         fetchFirebaseSyncKey<SyncStorePayload>(GLOBAL_STORE_SYNC_KEY),
@@ -1304,7 +1439,7 @@ export async function fetchSyncFromServer(): Promise<SyncStorePayload | null> {
   };
 
   const fetchSupabaseGlobal = async (): Promise<SyncStorePayload | null> => {
-    if (!isSupabaseConfigured()) return null;
+    if (!includeCloudDocs || !isSupabaseConfigured()) return null;
     const row = await fetchSupabaseSyncKey<SyncStorePayload>(GLOBAL_STORE_SYNC_KEY);
     return row?.payload || null;
   };
@@ -1322,8 +1457,8 @@ export async function fetchSyncFromServer(): Promise<SyncStorePayload | null> {
   if (stores.length === 0) return null;
   const merged = mergeSyncPayloads(stores);
 
-  // Automatic self-healing across Firebase Firestore, local /api/sync, and Supabase
-  if (merged) {
+  // Self-heal local /api/sync if cloud docs had newer records on initial load
+  if (merged && includeCloudDocs) {
     const localServerStore = endpointResults[0];
     if (localServerStore) {
       const localMemberCount = Array.isArray(localServerStore.members)
@@ -1353,55 +1488,6 @@ export async function fetchSyncFromServer(): Promise<SyncStorePayload | null> {
           }),
         }).catch(() => {});
       }
-    }
-
-    // If Firebase Firestore is empty or missing newly merged members/orders/QR from local server, seed/heal Firebase automatically
-    if (typeof window !== 'undefined') {
-      const fbMemberCount = Array.isArray(firebaseStore?.members) ? firebaseStore!.members!.length : 0;
-      const mergedMemberCount = Array.isArray(merged.members) ? merged.members.length : 0;
-      const fbRedCount = Array.isArray(firebaseStore?.redemptions)
-        ? firebaseStore!.redemptions!.length
-        : 0;
-      const mergedRedCount = Array.isArray(merged.redemptions) ? merged.redemptions.length : 0;
-
-      if (!firebaseStore || mergedMemberCount > fbMemberCount || mergedRedCount > fbRedCount) {
-        const compactMerged: SyncStorePayload = {
-          ...merged,
-          ...(merged.siteSettings
-            ? {
-                siteSettings: {
-                  ...merged.siteSettings,
-                  paymentQrUrl:
-                    merged.siteSettings.paymentQrUrl &&
-                    merged.siteSettings.paymentQrUrl.length > 120000
-                      ? '__FIREBASE_QR_DOC__'
-                      : merged.siteSettings.paymentQrUrl,
-                },
-              }
-            : {}),
-        };
-        void upsertFirebaseSyncKey<SyncStorePayload>(
-          GLOBAL_STORE_SYNC_KEY,
-          compactMerged,
-          SYNC_CLIENT_ID
-        );
-        if (merged.siteSettings?.paymentQrUrl) {
-          void upsertFirebaseSyncKey(
-            FIREBASE_QR_SYNC_KEY,
-            {
-              paymentQrUrl: merged.siteSettings.paymentQrUrl,
-              paymentQrMargin: merged.siteSettings.paymentQrMargin ?? 4,
-              paymentQrScale: merged.siteSettings.paymentQrScale ?? 100,
-              updatedAt: new Date().toISOString(),
-            },
-            SYNC_CLIENT_ID
-          );
-        }
-      }
-    }
-
-    if (isSupabaseConfigured() && !supabaseStore) {
-      void upsertSupabaseSyncKey<SyncStorePayload>(GLOBAL_STORE_SYNC_KEY, merged);
     }
   }
 
@@ -1476,8 +1562,8 @@ export function subscribeToRealtimeSync(
     }
   );
 
-  // 3. Immediately fetch authoritative merged state on startup
-  void fetchSyncFromServer().then((store) => {
+  // 3. Immediately fetch authoritative merged state on startup (including cloud docs once)
+  void fetchSyncFromServer(true).then((store) => {
     if (!isDisposed && store) {
       if (store.siteSettings?.paymentQrUrl) {
         latestQrCache = store.siteSettings.paymentQrUrl;
@@ -1540,10 +1626,10 @@ export function subscribeToRealtimeSync(
   };
   broadcastChannel?.addEventListener('message', handleBroadcastMessage);
 
-  // 6. Re-fetch latest row when browser tab regains focus (`visibilitychange` / `focus`) to recover cleanly after mobile sleep/backgrounding
+  // 6. Re-fetch latest state from /api/sync when browser tab regains focus (`visibilitychange` / `focus`)
   const handleVisibilityOrFocus = () => {
     if (document.visibilityState === 'visible') {
-      void fetchSyncFromServer().then((store) => {
+      void fetchSyncFromServer(false).then((store) => {
         if (!isDisposed && store) {
           onReceiveStore(store, false);
         }
@@ -1553,16 +1639,16 @@ export function subscribeToRealtimeSync(
   window.addEventListener('focus', handleVisibilityOrFocus);
   document.addEventListener('visibilitychange', handleVisibilityOrFocus);
 
-  // 7. Periodic background poll every 4 seconds as resilience backup alongside real-time Firestore onSnapshot
+  // 7. Fast 2.5-second live poll against /api/sync (0 Firestore quota used) so registrations & package orders update Back Office in real time
   const pollInterval = setInterval(() => {
     if (document.visibilityState === 'visible') {
-      void fetchSyncFromServer().then((store) => {
+      void fetchSyncFromServer(false).then((store) => {
         if (!isDisposed && store) {
           onReceiveStore(store, false);
         }
       });
     }
-  }, 4000);
+  }, 2500);
 
   return () => {
     isDisposed = true;

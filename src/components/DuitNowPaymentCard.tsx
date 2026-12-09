@@ -11,6 +11,7 @@ interface DuitNowPaymentCardProps {
   siteSettings?: SiteSettings;
   onUpdateQrImage?: (imageUrl: string | null) => void;
   onTriggerUploadClick?: () => void;
+  onBeforeWhatsAppClick?: () => boolean | void;
 }
 
 export const DuitNowPaymentCard: React.FC<DuitNowPaymentCardProps> = ({
@@ -20,6 +21,7 @@ export const DuitNowPaymentCard: React.FC<DuitNowPaymentCardProps> = ({
   whatsappNumber = '0126189919',
   siteSettings,
   onTriggerUploadClick,
+  onBeforeWhatsAppClick,
 }) => {
   const customQrFromStorage =
     typeof window !== 'undefined' ? localStorage.getItem('chillhealthy_duitnow_qr_custom') : null;
@@ -137,6 +139,14 @@ export const DuitNowPaymentCard: React.FC<DuitNowPaymentCardProps> = ({
           href={paymentWhatsappUrl}
           target="_blank"
           rel="noopener noreferrer"
+          onClick={(e) => {
+            if (onBeforeWhatsAppClick) {
+              const shouldContinue = onBeforeWhatsAppClick();
+              if (shouldContinue === false) {
+                e.preventDefault();
+              }
+            }
+          }}
           className="w-full py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-all shadow-sm flex items-center justify-center gap-1.5 cursor-pointer"
         >
           <MessageCircle className="w-4 h-4" />

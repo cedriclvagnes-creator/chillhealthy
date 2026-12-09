@@ -58,6 +58,7 @@ import {
   fetchSyncStore,
   subscribeToRealTimeSync,
   SyncStorePayload,
+  SYNC_CLIENT_ID,
   doesMemberMatchLoginInput,
   mergeMembersLists,
   mergeSingleRedemption,
@@ -66,11 +67,14 @@ import {
   filterOutDeletedRedemptions,
   isLegacyDeletedSeedAccount,
   reconcileRedemptionsFromMembers,
+  reconcileMembersFromRedemptions,
   buildMemberSyncKey,
   upsertMemberKeySyncData,
   fetchMemberKeySyncData,
   subscribeToMemberKeySync,
 } from './utils/syncClient';
+
+const lastServerHealAttemptByKey = new Map<string, number>();
 
 function reconcileMenuWithOutOfStockList(
   items: MealItem[],
@@ -626,28 +630,50 @@ export default function App() {
         } catch {}
       }
 
-      if (Array.isArray(payload.members)) {
+      if (Array.isArray(payload.members) || Array.isArray(payload.redemptions) || payload.upsertMember) {
+        const rawIncomingMembers = [
+          ...(Array.isArray(payload.members) ? payload.members : []),
+          ...(payload.upsertMember ? [payload.upsertMember] : []),
+        ];
         const authoritativeServerMembers = filterOutDeletedMembers(
-          payload.members,
+          rawIncomingMembers,
           serverDeletedIds
         );
 
+        const rawIncomingRedsForMembers = [
+          ...(Array.isArray(payload.redemptions) ? payload.redemptions : []),
+          ...(payload.upsertRedemption ? [payload.upsertRedemption] : []),
+        ];
+
         setMembers((prev) => {
-          // Keep any brand-new account registered or updated on this device in the last 30 seconds that is not deleted
-          const nowMs = Date.now();
-          const recentLocalRegistrations = filterOutDeletedMembers(prev, serverDeletedIds).filter(
-            (m) => {
-              const stamp = m.updatedAt || m.registeredAt;
-              if (!stamp) return false;
-              const regTime = new Date(stamp).getTime();
-              return !Number.isNaN(regTime) && nowMs - regTime < 30000;
+          // Preserve all non-deleted local members (never wipe out registered accounts after 30 seconds!)
+          const validLocalMembers = filterOutDeletedMembers(prev, serverDeletedIds);
+
+          let savedCurMember: MemberAccount | null = null;
+          try {
+            const rawCur = localStorage.getItem('chillhealthy_current_member');
+            if (rawCur && rawCur !== 'null') {
+              const parsedCur = JSON.parse(rawCur) as MemberAccount;
+              if (
+                parsedCur &&
+                !isLegacyDeletedSeedAccount(parsedCur) &&
+                filterOutDeletedMembers([parsedCur], serverDeletedIds).length > 0
+              ) {
+                savedCurMember = parsedCur;
+              }
             }
+          } catch {}
+
+          const mergedMembers = mergeMembersLists(
+            authoritativeServerMembers,
+            validLocalMembers,
+            savedCurMember,
+            serverDeletedIds
           );
 
-          const resolved = mergeMembersLists(
-            authoritativeServerMembers,
-            recentLocalRegistrations,
-            null,
+          const resolved = reconcileMembersFromRedemptions(
+            mergedMembers,
+            rawIncomingRedsForMembers,
             serverDeletedIds
           );
 
@@ -655,23 +681,53 @@ export default function App() {
             localStorage.setItem('chillhealthy_members', JSON.stringify(resolved));
           } catch {}
 
-          // If this device has a brand-new registration in the last 30s not yet on the server, push it
-          const serverKeys = new Set(
-            authoritativeServerMembers.map((m) => getMemberCanonicalKey(m)).filter(Boolean)
-          );
-          const unsyncedNewMember = recentLocalRegistrations.find((m) => {
-            const k = getMemberCanonicalKey(m);
-            return k && !serverKeys.has(k);
+          // If this browser has a valid non-deleted member (or activePackage) that the server payload is missing,
+          // push it directly to /api/sync (with a 10-second per-signature cooldown to avoid loops and 0 Firestore quota)
+          const serverMemberByKey = new Map<string, MemberAccount>();
+          for (const sm of authoritativeServerMembers) {
+            const k = getMemberCanonicalKey(sm);
+            if (k) serverMemberByKey.set(k, sm);
+          }
+
+          const unsyncedLocalMember = resolved.find((lm) => {
+            const k = getMemberCanonicalKey(lm);
+            if (!k) return false;
+            const sm = serverMemberByKey.get(k);
+            if (!sm) return true;
+            if (lm.activePackage && !sm.activePackage) return true;
+            if (
+              lm.activePackage?.signupOrderNo &&
+              lm.activePackage.signupOrderNo !== sm.activePackage?.signupOrderNo
+            ) {
+              return true;
+            }
+            return false;
           });
-          if (unsyncedNewMember) {
-            void pushSyncStore({ upsertMember: unsyncedNewMember, members: resolved });
+
+          if (unsyncedLocalMember) {
+            const sig = `${getMemberCanonicalKey(unsyncedLocalMember)}:${unsyncedLocalMember.activePackage?.signupOrderNo || 'none'}:${unsyncedLocalMember.activePackage?.adminConfirmed ? '1' : '0'}`;
+            const nowMs = Date.now();
+            const lastAttempt = lastServerHealAttemptByKey.get(sig) || 0;
+            if (nowMs - lastAttempt > 10000) {
+              lastServerHealAttemptByKey.set(sig, nowMs);
+              void fetch('/api/sync', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  upsertMember: unsyncedLocalMember,
+                  members: resolved,
+                  sourceClientId: SYNC_CLIENT_ID,
+                }),
+              }).catch(() => {});
+            }
           }
 
           setCurrentMember((curPrev) => {
-            if (!curPrev) return null;
+            const candidate = curPrev || savedCurMember;
+            if (!candidate) return null;
             if (
-              isLegacyDeletedSeedAccount(curPrev) ||
-              filterOutDeletedMembers([curPrev], serverDeletedIds).length === 0
+              isLegacyDeletedSeedAccount(candidate) ||
+              filterOutDeletedMembers([candidate], serverDeletedIds).length === 0
             ) {
               try {
                 localStorage.removeItem('chillhealthy_current_member');
@@ -679,7 +735,7 @@ export default function App() {
               return null;
             }
             const updatedCur = resolved.find((m) =>
-              doesMemberMatchLoginInput(m, curPrev.phone || curPrev.id)
+              doesMemberMatchLoginInput(m, candidate.phone || candidate.id)
             );
             if (updatedCur) {
               try {
@@ -687,15 +743,7 @@ export default function App() {
               } catch {}
               return updatedCur;
             }
-            // If currentMember was registered in the last 30s, keep it active
-            const curRegTime = curPrev.registeredAt ? new Date(curPrev.registeredAt).getTime() : 0;
-            if (curRegTime && nowMs - curRegTime < 30000) {
-              return curPrev;
-            }
-            try {
-              localStorage.removeItem('chillhealthy_current_member');
-            } catch {}
-            return null;
+            return candidate;
           });
 
           return resolved;
@@ -776,11 +824,26 @@ export default function App() {
             localStorage.setItem('chillhealthy_redemptions', JSON.stringify(resolvedReds));
           } catch {}
 
+          // If local redemptions contain a valid non-deleted order not yet in server payload.redemptions, heal /api/sync once
           if (Array.isArray(payload.redemptions)) {
             const serverRedIds = new Set(cleanRedemptions.map((r) => r.id).filter(Boolean));
-            const unsyncedNewRed = resolvedReds.find((r) => r.id && !serverRedIds.has(r.id));
-            if (unsyncedNewRed) {
-              void pushSyncStore({ upsertRedemption: unsyncedNewRed, redemptions: resolvedReds });
+            const unsyncedRed = resolvedReds.find((r) => r && r.id && !serverRedIds.has(r.id));
+            if (unsyncedRed) {
+              const sig = `red:${unsyncedRed.id}`;
+              const nowMs = Date.now();
+              const lastAttempt = lastServerHealAttemptByKey.get(sig) || 0;
+              if (nowMs - lastAttempt > 10000) {
+                lastServerHealAttemptByKey.set(sig, nowMs);
+                void fetch('/api/sync', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    upsertRedemption: unsyncedRed,
+                    redemptions: resolvedReds,
+                    sourceClientId: SYNC_CLIENT_ID,
+                  }),
+                }).catch(() => {});
+              }
             }
           }
 
@@ -2021,20 +2084,40 @@ export default function App() {
       });
     }
 
+    const reconciledPkgRedemptions = reconcileRedemptionsFromMembers(
+      nextMembersList,
+      redemptions
+    );
     setMembers(nextMembersList);
+    setRedemptions(reconciledPkgRedemptions);
     try {
       localStorage.setItem('chillhealthy_members', JSON.stringify(nextMembersList));
       localStorage.setItem('chillhealthy_current_member', JSON.stringify(updatedOrCreatedMember));
+      localStorage.setItem('chillhealthy_redemptions', JSON.stringify(reconciledPkgRedemptions));
     } catch {}
     const pkgMemberKey = buildMemberSyncKey(
       updatedOrCreatedMember.phone || updatedOrCreatedMember.memberNumber || updatedOrCreatedMember.id
     );
     if (pkgMemberKey) {
-      void upsertMemberKeySyncData(pkgMemberKey, { member: updatedOrCreatedMember });
+      void upsertMemberKeySyncData(pkgMemberKey, {
+        member: updatedOrCreatedMember,
+        redemptions: reconciledPkgRedemptions.filter(
+          (r) => normalizeMalaysianPhone(r.memberPhone || '') === normCustomerPhone
+        ),
+      });
     }
+    const matchingPkgOrder = reconciledPkgRedemptions.find(
+      (r) =>
+        r.orderType === 'Package Subscription' &&
+        (r.orderNumber === customer.orderNumber ||
+          r.id === customer.orderNumber ||
+          normalizeMalaysianPhone(r.memberPhone || '') === normCustomerPhone)
+    );
     void pushSyncStore({
       upsertMember: updatedOrCreatedMember,
       members: nextMembersList,
+      ...(matchingPkgOrder ? { upsertRedemption: matchingPkgOrder } : {}),
+      redemptions: reconciledPkgRedemptions,
       forceBroadcast: true,
     });
   };

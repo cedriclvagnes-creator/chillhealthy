@@ -19,6 +19,7 @@ import {
   isLegacyDeletedSeedAccount,
   isLegacyDeletedRedemption,
   reconcileRedemptionsFromMembers,
+  reconcileMembersFromRedemptions,
   GLOBAL_STORE_SYNC_KEY,
   mergeSyncPayloads,
   SyncStorePayload,
@@ -50,59 +51,15 @@ interface ServerStore {
 
 /**
  * Ensures any customer phone present in active redemptions (e.g. Package Subscription or Meal Plan orders)
- * has a corresponding registered MemberAccount in members so they can log in from any device worldwide,
- * unless that customer was explicitly deleted by Admin.
+ * has a corresponding registered MemberAccount in members with activePackage populated so they appear in Back Office
+ * and can log in from any device worldwide, unless that customer was explicitly deleted by Admin.
  */
 function reconcileMembersWithOrders(
   members: MemberAccount[],
   redemptions: MealRedemption[],
   deletedMemberIds: string[]
 ): MemberAccount[] {
-  const cleanMembers = filterOutDeletedMembers(members, deletedMemberIds);
-  const deletedSet = new Set(
-    (deletedMemberIds || []).flatMap((id) => {
-      const norm = normalizeMalaysianPhone(id);
-      return norm ? [id.toLowerCase(), norm] : [id.toLowerCase()];
-    })
-  );
-
-  const existingKeys = new Set(cleanMembers.map((m) => getMemberCanonicalKey(m)).filter(Boolean));
-
-  for (const r of redemptions || []) {
-    if (!r || !r.memberPhone) continue;
-    if (isLegacyDeletedRedemption(r)) continue;
-    const normPhone = normalizeMalaysianPhone(r.memberPhone);
-    if (!normPhone || normPhone.length < 9) continue;
-    if (deletedSet.has(normPhone) || (r.memberId && deletedSet.has(r.memberId.toLowerCase()))) {
-      continue;
-    }
-
-    if (!existingKeys.has(normPhone)) {
-      const nowIso = new Date().toISOString();
-      const autoMember: MemberAccount = {
-        id: normPhone,
-        memberNumber: normPhone,
-        name: r.memberName || 'Registered Member',
-        email: `${normPhone}@customer.chill-healthy.com`,
-        phone: normPhone,
-        password: '123456',
-        address: r.deliveryAddress || '',
-        area: r.area || '',
-        postalCode: r.postalCode || '',
-        activeAddressSlot: 1,
-        registeredAt: r.createdAt || nowIso,
-        updatedAt: nowIso,
-        activePackage: null,
-        creditsHistory: [],
-      };
-      if (!isLegacyDeletedSeedAccount(autoMember)) {
-        cleanMembers.push(autoMember);
-        existingKeys.add(normPhone);
-      }
-    }
-  }
-
-  return cleanMembers;
+  return reconcileMembersFromRedemptions(members, redemptions, deletedMemberIds);
 }
 
 function mergeRedemptionsList(
