@@ -18,7 +18,15 @@ import {
   filterOutDeletedRedemptions,
   isLegacyDeletedSeedAccount,
   isLegacyDeletedRedemption,
+  GLOBAL_STORE_SYNC_KEY,
+  mergeSyncPayloads,
+  SyncStorePayload,
 } from './src/utils/syncClient';
+import {
+  fetchFirebaseSyncKey,
+  upsertFirebaseSyncKey,
+  FIREBASE_QR_SYNC_KEY,
+} from './src/utils/firebaseClient';
 import { MemberAccount, MealRedemption } from './src/types';
 
 const PORT = 3000;
@@ -228,19 +236,120 @@ function loadStoreFromDisk(): ServerStore {
   return getDefaultStore();
 }
 
-function saveStoreToDisk(store: ServerStore) {
+function saveStoreToDisk(storeToSave: ServerStore, skipFirebasePush = false) {
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
-    fs.writeFileSync(STORE_FILE, JSON.stringify(store, null, 2), 'utf-8');
+    fs.writeFileSync(STORE_FILE, JSON.stringify(storeToSave, null, 2), 'utf-8');
   } catch (err) {
     console.error('Failed to persist store to disk:', err);
+  }
+
+  if (!skipFirebasePush) {
+    void (async () => {
+      try {
+        const compactForFirebase: SyncStorePayload = {
+          ...storeToSave,
+          siteSettings: {
+            ...storeToSave.siteSettings,
+            paymentQrUrl:
+              storeToSave.siteSettings.paymentQrUrl &&
+              storeToSave.siteSettings.paymentQrUrl.length > 120000
+                ? '__FIREBASE_QR_DOC__'
+                : storeToSave.siteSettings.paymentQrUrl,
+          },
+        };
+        await upsertFirebaseSyncKey(GLOBAL_STORE_SYNC_KEY, compactForFirebase, 'server_node');
+        if (storeToSave.siteSettings.paymentQrUrl !== undefined) {
+          await upsertFirebaseSyncKey(
+            FIREBASE_QR_SYNC_KEY,
+            {
+              paymentQrUrl: storeToSave.siteSettings.paymentQrUrl || '',
+              paymentQrMargin: storeToSave.siteSettings.paymentQrMargin ?? 4,
+              paymentQrScale: storeToSave.siteSettings.paymentQrScale ?? 100,
+              updatedAt: storeToSave.updatedAt,
+            },
+            'server_node'
+          );
+        }
+      } catch (err) {
+        console.warn('[Server Firebase Sync] Warning syncing store to Firestore:', err);
+      }
+    })();
   }
 }
 
 let store: ServerStore = loadStoreFromDisk();
-saveStoreToDisk(store);
+saveStoreToDisk(store, true);
+
+async function hydrateStoreFromFirebaseCloud() {
+  try {
+    const [fbGlobal, fbQr] = await Promise.all([
+      fetchFirebaseSyncKey<SyncStorePayload>(GLOBAL_STORE_SYNC_KEY),
+      fetchFirebaseSyncKey<{
+        paymentQrUrl?: string;
+        paymentQrMargin?: number;
+        paymentQrScale?: number;
+      }>(FIREBASE_QR_SYNC_KEY),
+    ]);
+
+    if (fbGlobal?.payload) {
+      const cloudStore: SyncStorePayload = {
+        ...fbGlobal.payload,
+        ...(fbGlobal.payload.siteSettings
+          ? {
+              siteSettings: {
+                ...fbGlobal.payload.siteSettings,
+                paymentQrUrl:
+                  fbQr?.payload?.paymentQrUrl ||
+                  (fbGlobal.payload.siteSettings.paymentQrUrl !== '__FIREBASE_QR_DOC__'
+                    ? fbGlobal.payload.siteSettings.paymentQrUrl || ''
+                    : ''),
+              },
+            }
+          : {}),
+      };
+
+      const merged = mergeSyncPayloads([store, cloudStore]);
+      if (merged) {
+        const delMems = merged.deletedMemberIds || store.deletedMemberIds;
+        const delReds = merged.deletedRedemptionIds || store.deletedRedemptionIds;
+        const nextMembers = reconcileMembersWithOrders(
+          merged.members || store.members,
+          merged.redemptions || store.redemptions,
+          delMems
+        );
+        store = {
+          ...store,
+          siteSettings: merged.siteSettings || store.siteSettings,
+          packages: merged.packages || store.packages,
+          menuItems: merged.menuItems || store.menuItems,
+          members: nextMembers,
+          deletedMemberIds: delMems,
+          redemptions: filterOutDeletedRedemptions(
+            merged.redemptions || store.redemptions,
+            delReds,
+            delMems
+          ),
+          deletedRedemptionIds: delReds,
+          refundRecords: merged.refundRecords || store.refundRecords,
+          updatedAt: merged.updatedAt || new Date().toISOString(),
+        };
+        saveStoreToDisk(store, false);
+        broadcastSyncEvent('firebase_cloud');
+        return;
+      }
+    }
+
+    // Seed Firebase Firestore with current authoritative server store on initial setup
+    saveStoreToDisk(store, false);
+  } catch (err) {
+    console.warn('[Server Firebase Sync] Initial cloud hydration warning:', err);
+  }
+}
+
+void hydrateStoreFromFirebaseCloud();
 
 // Connected SSE clients for instant real-time push across mobile, tablet, and website worldwide
 const sseClients = new Set<express.Response>();

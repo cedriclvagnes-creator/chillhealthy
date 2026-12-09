@@ -1,0 +1,51 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidAppSyncRecord(data, syncKey) {
+      return data.keys().hasAll(['syncKey', 'payloadData', 'sourceClientId', 'updatedAtIso']) &&
+        data.keys().hasOnly(['syncKey', 'payloadData', 'sourceClientId', 'updatedAtIso']) &&
+        data.syncKey is string &&
+        data.syncKey.size() >= 1 &&
+        data.syncKey.size() <= 128 &&
+        data.syncKey.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.syncKey == syncKey &&
+        data.payloadData is string &&
+        data.payloadData.size() >= 2 &&
+        data.payloadData.size() <= 900000 &&
+        data.sourceClientId is string &&
+        data.sourceClientId.size() >= 1 &&
+        data.sourceClientId.size() <= 128 &&
+        data.sourceClientId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.updatedAtIso is string &&
+        data.updatedAtIso.size() >= 10 &&
+        data.updatedAtIso.size() <= 64;
+    }
+
+    match /app_sync_data/{syncKey} {
+      allow get: if isValidId(syncKey);
+      allow list: if false;
+      allow create: if isValidId(syncKey) && isValidAppSyncRecord(incoming(), syncKey);
+      allow update: if isValidId(syncKey) &&
+        isValidAppSyncRecord(incoming(), syncKey) &&
+        incoming().syncKey == existing().syncKey &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['payloadData', 'sourceClientId', 'updatedAtIso']);
+      allow delete: if false;
+    }
+  }
+}

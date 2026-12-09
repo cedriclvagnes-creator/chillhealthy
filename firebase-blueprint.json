@@ -1,0 +1,46 @@
+{
+  "entities": {
+    "AppSyncRecord": {
+      "title": "AppSyncRecord",
+      "description": "Key-based real-time synchronization record for CHILL Healthy store, payment QR, member accounts, carts, and orders.",
+      "type": "object",
+      "properties": {
+        "syncKey": {
+          "type": "string",
+          "description": "Canonical sync key (e.g., chillhealthy_global_store, chillhealthy_qr_photo, or normalized Malaysian phone number).",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "payloadData": {
+          "type": "string",
+          "description": "Serialized payload data for the synchronized state slice.",
+          "minLength": 2,
+          "maxLength": 900000
+        },
+        "sourceClientId": {
+          "type": "string",
+          "description": "Client identifier that pushed this sync update.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAtIso": {
+          "type": "string",
+          "description": "ISO timestamp string of the latest synchronization mutation.",
+          "minLength": 10,
+          "maxLength": 64
+        }
+      },
+      "required": ["syncKey", "payloadData", "sourceClientId", "updatedAtIso"]
+    }
+  },
+  "firestore": {
+    "/app_sync_data/{syncKey}": {
+      "schema": {
+        "$ref": "#/entities/AppSyncRecord"
+      },
+      "description": "Stores real-time synchronized store state, QR images, member profiles, carts, and kitchen redemptions indexed by syncKey."
+    }
+  }
+}
