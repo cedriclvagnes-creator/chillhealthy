@@ -5,8 +5,26 @@ import {
   MemberAccount,
   MealRedemption,
   MealDeletionRefundRecord,
+  CartItem,
 } from '../types';
 import { normalizeMalaysianPhone } from './malaysiaPhone';
+import {
+  fetchSupabaseSyncKey,
+  upsertSupabaseSyncKey,
+  subscribeSupabaseSyncKey,
+  isSupabaseConfigured,
+  AppSyncDataRow,
+} from './supabaseClient';
+
+export const GLOBAL_STORE_SYNC_KEY = 'chillhealthy_global_store';
+
+export interface MemberKeySyncPayload {
+  syncKey: string;
+  member?: MemberAccount;
+  cart?: CartItem[];
+  redemptions?: MealRedemption[];
+  updatedAt: string;
+}
 
 export interface SyncStorePayload {
   siteSettings?: SiteSettings;
@@ -41,6 +59,19 @@ try {
 }
 
 /**
+ * Normalizes any phone number, member ID, or booking key into a canonical `sync_key` for Supabase `app_sync_data`.
+ */
+export function buildMemberSyncKey(rawPhoneOrId: string): string {
+  const clean = (rawPhoneOrId || '').trim();
+  if (!clean) return '';
+  const norm = normalizeMalaysianPhone(clean);
+  if (norm && norm.length >= 9) {
+    return norm;
+  }
+  return clean.toLowerCase();
+}
+
+/**
  * Returns a canonical key for deduplicating & merging MemberAccount records across devices.
  * Prioritizes normalized Malaysian handphone number so accounts created with 012-xxx, +6012xxx, or 012xxx unify cleanly.
  */
@@ -72,7 +103,6 @@ export function isLegacyDeletedSeedAccount(
   const refUpper = (member.referralCode || '').trim().toUpperCase();
   const orderNo = member.activePackage?.signupOrderNo || '';
 
-  // Always block the deleted demo seed account signatures
   if (
     idLower === 'mem-uuu-8587' ||
     nameLower === 'uuu' ||
@@ -86,7 +116,6 @@ export function isLegacyDeletedSeedAccount(
     return true;
   }
 
-  // Any fresh account registered after 2026-10-19T06:50:00Z is a real live customer registration
   if (member.registeredAt) {
     const regMs = new Date(member.registeredAt).getTime();
     if (!Number.isNaN(regMs) && regMs >= new Date('2026-10-19T06:50:00.000Z').getTime()) {
@@ -409,7 +438,7 @@ function getSyncEndpoints(): string[] {
 }
 
 /**
- * Merges multiple SyncStorePayload snapshots from local and peer live/dev servers into a single authoritative store.
+ * Merges multiple SyncStorePayload snapshots from Supabase, local, and peer live/dev servers into a single authoritative store.
  */
 export function mergeSyncPayloads(stores: SyncStorePayload[]): SyncStorePayload | null {
   const validStores = stores.filter((s) => s && typeof s === 'object');
@@ -443,10 +472,14 @@ export function mergeSyncPayloads(stores: SyncStorePayload[]): SyncStorePayload 
 
   let mergedMembers: MemberAccount[] = [];
   for (const s of validStores) {
-    if (Array.isArray(s.members)) {
+    const listToMerge = [
+      ...(Array.isArray(s.members) ? s.members : []),
+      ...(s.upsertMember ? [s.upsertMember] : []),
+    ];
+    if (listToMerge.length > 0) {
       mergedMembers = mergeMembersLists(
         mergedMembers,
-        s.members,
+        listToMerge,
         null,
         combinedDeletedMemberIds
       );
@@ -455,8 +488,12 @@ export function mergeSyncPayloads(stores: SyncStorePayload[]): SyncStorePayload 
 
   const redemptionMap = new Map<string, MealRedemption>();
   for (const s of validStores) {
+    const rawReds = [
+      ...(Array.isArray(s.redemptions) ? s.redemptions : []),
+      ...(s.upsertRedemption ? [s.upsertRedemption] : []),
+    ];
     const cleanReds = filterOutDeletedRedemptions(
-      Array.isArray(s.redemptions) ? s.redemptions : [],
+      rawReds,
       combinedDeletedRedemptionIds,
       combinedDeletedMemberIds
     );
@@ -487,20 +524,35 @@ export function mergeSyncPayloads(stores: SyncStorePayload[]): SyncStorePayload 
     ) {
       next.paymentBankName = 'DuitNow QR';
     }
-    // Preserve custom attached QR photo if an older/peer snapshot had an empty paymentQrUrl
     const prevCustomQr =
       acc?.paymentQrUrl && acc.paymentQrUrl !== '/duitnow-qr-chillhealthy.svg'
         ? acc.paymentQrUrl
         : '';
-    if (!next.paymentQrUrl && prevCustomQr) {
+    if (!next.paymentQrUrl && prevCustomQr && !s.clearPaymentQr) {
       next.paymentQrUrl = prevCustomQr;
     }
     return next;
   }, latest.siteSettings);
 
+  const mergedPackages =
+    validStores
+      .slice()
+      .reverse()
+      .find((s) => Array.isArray(s.packages) && s.packages.length > 0)?.packages ||
+    latest.packages;
+
+  const mergedMenuItems =
+    validStores
+      .slice()
+      .reverse()
+      .find((s) => Array.isArray(s.menuItems) && s.menuItems.length > 0)?.menuItems ||
+    latest.menuItems;
+
   return {
     ...latest,
     siteSettings: mergedSiteSettings,
+    packages: mergedPackages,
+    menuItems: mergedMenuItems,
     members: mergedMembers,
     deletedMemberIds: combinedDeletedMemberIds,
     redemptions: Array.from(redemptionMap.values()),
@@ -511,24 +563,180 @@ export function mergeSyncPayloads(stores: SyncStorePayload[]): SyncStorePayload 
 }
 
 /**
- * Push partial or full Back Office / Store updates to the server and broadcast across all tabs & devices worldwide
+ * Upserts a specific user/member/cart/booking record by their unique `sync_key` (phone number / member ID) to Supabase `app_sync_data`.
+ */
+export async function upsertMemberKeySyncData(
+  rawKey: string,
+  partialData: Partial<MemberKeySyncPayload>
+): Promise<MemberKeySyncPayload | null> {
+  const syncKey = buildMemberSyncKey(rawKey);
+  if (!syncKey) return null;
+
+  const nowIso = new Date().toISOString();
+
+  // Merge with existing Supabase row if configured
+  let existingPayload: MemberKeySyncPayload | null = null;
+  if (isSupabaseConfigured()) {
+    const existingRow = await fetchSupabaseSyncKey<MemberKeySyncPayload>(syncKey);
+    if (existingRow?.payload) {
+      existingPayload = existingRow.payload;
+    }
+  }
+
+  const mergedMember =
+    partialData.member && existingPayload?.member
+      ? mergeSingleMember(existingPayload.member, partialData.member)
+      : partialData.member || existingPayload?.member;
+
+  const mergedRedemptions = (() => {
+    const base = existingPayload?.redemptions || [];
+    const inc = partialData.redemptions || [];
+    if (base.length === 0 && inc.length === 0) return undefined;
+    const map = new Map<string, MealRedemption>();
+    for (const r of [...base, ...inc]) {
+      if (r && r.id) map.set(r.id, r);
+    }
+    return Array.from(map.values());
+  })();
+
+  const finalPayload: MemberKeySyncPayload = {
+    syncKey,
+    member: mergedMember,
+    cart: partialData.cart !== undefined ? partialData.cart : existingPayload?.cart,
+    redemptions: mergedRedemptions,
+    updatedAt: nowIso,
+  };
+
+  if (isSupabaseConfigured()) {
+    await upsertSupabaseSyncKey<MemberKeySyncPayload>(syncKey, finalPayload);
+  }
+
+  // Broadcast on local channel as well
+  try {
+    broadcastChannel?.postMessage({
+      type: 'MEMBER_KEY_SYNC_UPDATE',
+      sourceClientId: SYNC_CLIENT_ID,
+      syncKey,
+      payload: finalPayload,
+    });
+  } catch {}
+
+  return finalPayload;
+}
+
+/**
+ * Fetches a specific user/member/cart/booking record by their unique `sync_key` from Supabase `app_sync_data`.
+ */
+export async function fetchMemberKeySyncData(
+  rawKey: string
+): Promise<MemberKeySyncPayload | null> {
+  const syncKey = buildMemberSyncKey(rawKey);
+  if (!syncKey || !isSupabaseConfigured()) return null;
+
+  const row = await fetchSupabaseSyncKey<MemberKeySyncPayload>(syncKey);
+  return row?.payload || null;
+}
+
+/**
+ * Subscribes to real-time updates for a specific `sync_key` (e.g. member phone number or booking key)
+ * via Supabase Realtime (`postgres_changes` on `INSERT` and `UPDATE` filtered by `sync_key`)
+ * plus `visibilitychange` focus recovery.
+ */
+export function subscribeToMemberKeySync(
+  rawKey: string,
+  onUpdate: (payload: MemberKeySyncPayload) => void
+): () => void {
+  const syncKey = buildMemberSyncKey(rawKey);
+  if (!syncKey) return () => {};
+
+  const unsubSupabase = subscribeSupabaseSyncKey<MemberKeySyncPayload>(
+    syncKey,
+    (row: AppSyncDataRow<MemberKeySyncPayload>) => {
+      if (row && row.payload) {
+        onUpdate(row.payload);
+      }
+    }
+  );
+
+  const handleBroadcast = (event: MessageEvent) => {
+    const data = event.data;
+    if (
+      data &&
+      data.type === 'MEMBER_KEY_SYNC_UPDATE' &&
+      data.sourceClientId !== SYNC_CLIENT_ID &&
+      data.syncKey === syncKey &&
+      data.payload
+    ) {
+      onUpdate(data.payload);
+    }
+  };
+  broadcastChannel?.addEventListener('message', handleBroadcast);
+
+  return () => {
+    unsubSupabase();
+    broadcastChannel?.removeEventListener('message', handleBroadcast);
+  };
+}
+
+/**
+ * Push partial or full Back Office / Store updates to Supabase (`app_sync_data`) and the Express server,
+ * broadcasting across all tabs & devices worldwide.
  */
 export async function pushSyncToServer(payload: SyncStorePayload): Promise<SyncStorePayload | null> {
+  const nowIso = new Date().toISOString();
+  const stampedPayload: SyncStorePayload = {
+    ...payload,
+    updatedAt: nowIso,
+  };
+
   // 1. Broadcast immediately over BroadcastChannel for instant same-browser multi-tab sync
   try {
     broadcastChannel?.postMessage({
       type: 'SYNC_UPDATE',
       sourceClientId: SYNC_CLIENT_ID,
-      store: payload,
-      timestamp: new Date().toISOString(),
+      store: stampedPayload,
+      timestamp: nowIso,
     });
   } catch {
     // ignore BroadcastChannel errors
   }
 
+  // 2. If a specific member is upserted, also upsert their individual `sync_key` row in Supabase
+  if (isSupabaseConfigured() && stampedPayload.upsertMember) {
+    const memberKey = buildMemberSyncKey(
+      stampedPayload.upsertMember.phone ||
+        stampedPayload.upsertMember.memberNumber ||
+        stampedPayload.upsertMember.id
+    );
+    if (memberKey) {
+      void upsertMemberKeySyncData(memberKey, {
+        member: stampedPayload.upsertMember,
+      });
+    }
+  }
+
+  // 3. Upsert global store row in Supabase (`sync_key = 'chillhealthy_global_store'`)
+  const supabasePromise = (async (): Promise<SyncStorePayload | null> => {
+    if (!isSupabaseConfigured()) return null;
+    try {
+      const existingRow = await fetchSupabaseSyncKey<SyncStorePayload>(GLOBAL_STORE_SYNC_KEY);
+      const mergedForSupabase = existingRow?.payload
+        ? mergeSyncPayloads([existingRow.payload, stampedPayload]) || stampedPayload
+        : stampedPayload;
+      const saved = await upsertSupabaseSyncKey<SyncStorePayload>(
+        GLOBAL_STORE_SYNC_KEY,
+        mergedForSupabase
+      );
+      return saved?.payload || mergedForSupabase;
+    } catch {
+      return null;
+    }
+  })();
+
+  // 4. Persist & broadcast via all backend endpoints (both local and live/dev peer)
   const endpoints = getSyncEndpoints();
   const bodyStr = JSON.stringify({
-    ...payload,
+    ...stampedPayload,
     sourceClientId: SYNC_CLIENT_ID,
   });
 
@@ -553,17 +761,20 @@ export async function pushSyncToServer(payload: SyncStorePayload): Promise<SyncS
     }
   };
 
-  // 2. Persist & broadcast via all backend endpoints (both local and live/dev peer)
-  const results = await Promise.allSettled(endpoints.map((ep) => postToEndpoint(ep)));
-  const returnedStores = results
-    .map((r) => (r.status === 'fulfilled' ? r.value : null))
-    .filter((s): s is SyncStorePayload => Boolean(s));
+  const [supabaseStore, ...endpointResults] = await Promise.all([
+    supabasePromise,
+    ...endpoints.map((ep) => postToEndpoint(ep)),
+  ]);
+
+  const returnedStores = [supabaseStore, ...endpointResults].filter(
+    (s): s is SyncStorePayload => Boolean(s)
+  );
 
   return mergeSyncPayloads(returnedStores);
 }
 
 /**
- * Fetch the latest authoritative store from the server (merging both local and peer live/dev instances)
+ * Fetch the latest authoritative store from Supabase (`app_sync_data`) and the Express server
  */
 export async function fetchSyncFromServer(): Promise<SyncStorePayload | null> {
   const endpoints = getSyncEndpoints();
@@ -586,38 +797,59 @@ export async function fetchSyncFromServer(): Promise<SyncStorePayload | null> {
     }
   };
 
-  const results = await Promise.allSettled(endpoints.map((ep) => fetchEndpoint(ep)));
-  const stores = results
-    .map((r) => (r.status === 'fulfilled' ? r.value : null))
-    .filter((s): s is SyncStorePayload => Boolean(s));
+  const fetchSupabaseGlobal = async (): Promise<SyncStorePayload | null> => {
+    if (!isSupabaseConfigured()) return null;
+    const row = await fetchSupabaseSyncKey<SyncStorePayload>(GLOBAL_STORE_SYNC_KEY);
+    return row?.payload || null;
+  };
+
+  const [supabaseStore, ...endpointResults] = await Promise.all([
+    fetchSupabaseGlobal(),
+    ...endpoints.map((ep) => fetchEndpoint(ep)),
+  ]);
+
+  const stores = [supabaseStore, ...endpointResults].filter(
+    (s): s is SyncStorePayload => Boolean(s)
+  );
 
   if (stores.length === 0) return null;
   const merged = mergeSyncPayloads(stores);
 
-  // If peer server had newly registered members, redemptions, or updated QR settings not yet on local /api/sync, heal local /api/sync automatically
-  if (stores.length > 1 && merged && stores[0]) {
-    const localMemberCount = Array.isArray(stores[0].members) ? stores[0].members.length : 0;
-    const mergedMemberCount = Array.isArray(merged.members) ? merged.members.length : 0;
-    const localRedCount = Array.isArray(stores[0].redemptions) ? stores[0].redemptions.length : 0;
-    const mergedRedCount = Array.isArray(merged.redemptions) ? merged.redemptions.length : 0;
-    const localQr = stores[0].siteSettings?.paymentQrUrl || '';
-    const mergedQr = merged.siteSettings?.paymentQrUrl || '';
+  // If Supabase or peer server had newly registered members, redemptions, or updated QR settings not yet on local /api/sync, heal automatically
+  if (stores.length > 1 && merged) {
+    const localServerStore = endpointResults[0];
+    if (localServerStore) {
+      const localMemberCount = Array.isArray(localServerStore.members)
+        ? localServerStore.members.length
+        : 0;
+      const mergedMemberCount = Array.isArray(merged.members) ? merged.members.length : 0;
+      const localRedCount = Array.isArray(localServerStore.redemptions)
+        ? localServerStore.redemptions.length
+        : 0;
+      const mergedRedCount = Array.isArray(merged.redemptions) ? merged.redemptions.length : 0;
+      const localQr = localServerStore.siteSettings?.paymentQrUrl || '';
+      const mergedQr = merged.siteSettings?.paymentQrUrl || '';
 
-    if (
-      mergedMemberCount > localMemberCount ||
-      mergedRedCount > localRedCount ||
-      (mergedQr && mergedQr !== localQr)
-    ) {
-      void fetch('/api/sync', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          siteSettings: merged.siteSettings,
-          members: merged.members,
-          redemptions: merged.redemptions,
-          sourceClientId: SYNC_CLIENT_ID,
-        }),
-      }).catch(() => {});
+      if (
+        mergedMemberCount > localMemberCount ||
+        mergedRedCount > localRedCount ||
+        (mergedQr && mergedQr !== localQr)
+      ) {
+        void fetch('/api/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            siteSettings: merged.siteSettings,
+            members: merged.members,
+            redemptions: merged.redemptions,
+            sourceClientId: SYNC_CLIENT_ID,
+          }),
+        }).catch(() => {});
+      }
+    }
+
+    if (isSupabaseConfigured() && !supabaseStore) {
+      void upsertSupabaseSyncKey<SyncStorePayload>(GLOBAL_STORE_SYNC_KEY, merged);
     }
   }
 
@@ -625,7 +857,8 @@ export async function fetchSyncFromServer(): Promise<SyncStorePayload | null> {
 }
 
 /**
- * Subscribe to real-time updates via Server-Sent Events (SSE), BroadcastChannel, visibility focus, and live polling
+ * Subscribe to real-time updates via Supabase Realtime (`postgres_changes` on `INSERT` and `UPDATE`
+ * filtered by `sync_key`), Server-Sent Events (SSE), BroadcastChannel, and `visibilitychange` focus recovery.
  */
 export function subscribeToRealtimeSync(
   onReceiveStore: (store: SyncStorePayload, isInitial?: boolean) => void
@@ -634,13 +867,24 @@ export function subscribeToRealtimeSync(
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let isDisposed = false;
 
-  // Immediately fetch authoritative state via HTTP GET on startup in addition to SSE
+  // 1. Subscribe to Supabase Realtime postgres_changes on `GLOBAL_STORE_SYNC_KEY`
+  const unsubSupabaseGlobal = subscribeSupabaseSyncKey<SyncStorePayload>(
+    GLOBAL_STORE_SYNC_KEY,
+    (row) => {
+      if (!isDisposed && row && row.payload) {
+        onReceiveStore(row.payload, false);
+      }
+    }
+  );
+
+  // 2. Immediately fetch authoritative merged state on startup
   void fetchSyncFromServer().then((store) => {
     if (!isDisposed && store) {
       onReceiveStore(store, true);
     }
   });
 
+  // 3. Connect Express SSE stream
   const connectSSE = () => {
     if (isDisposed || typeof window === 'undefined' || !('EventSource' in window)) return;
     try {
@@ -673,7 +917,7 @@ export function subscribeToRealtimeSync(
 
   connectSSE();
 
-  // Listen to BroadcastChannel for instant cross-tab sync
+  // 4. Listen to BroadcastChannel for instant cross-tab sync
   const handleBroadcastMessage = (event: MessageEvent) => {
     const data = event.data;
     if (data && data.type === 'SYNC_UPDATE' && data.sourceClientId !== SYNC_CLIENT_ID && data.store) {
@@ -682,11 +926,11 @@ export function subscribeToRealtimeSync(
   };
   broadcastChannel?.addEventListener('message', handleBroadcastMessage);
 
-  // Sync whenever tablet/mobile/website tab becomes visible or regains focus
+  // 5. Re-fetch latest row when browser tab regains focus (`visibilitychange` / `focus`) to recover cleanly after mobile sleep/backgrounding
   const handleVisibilityOrFocus = () => {
     if (document.visibilityState === 'visible') {
-      fetchSyncFromServer().then((store) => {
-        if (store) {
+      void fetchSyncFromServer().then((store) => {
+        if (!isDisposed && store) {
           onReceiveStore(store, false);
         }
       });
@@ -695,11 +939,11 @@ export function subscribeToRealtimeSync(
   window.addEventListener('focus', handleVisibilityOrFocus);
   document.addEventListener('visibilitychange', handleVisibilityOrFocus);
 
-  // Periodic background poll every 2.5 seconds so all worldwide mobile/tablet/website clients stay in instant real-time sync
+  // 6. Periodic background poll every 2.5 seconds so all worldwide mobile/tablet/website clients stay in instant real-time sync
   const pollInterval = setInterval(() => {
     if (document.visibilityState === 'visible') {
-      fetchSyncFromServer().then((store) => {
-        if (store) {
+      void fetchSyncFromServer().then((store) => {
+        if (!isDisposed && store) {
           onReceiveStore(store, false);
         }
       });
@@ -708,6 +952,7 @@ export function subscribeToRealtimeSync(
 
   return () => {
     isDisposed = true;
+    unsubSupabaseGlobal();
     if (reconnectTimer) clearTimeout(reconnectTimer);
     clearInterval(pollInterval);
     try {

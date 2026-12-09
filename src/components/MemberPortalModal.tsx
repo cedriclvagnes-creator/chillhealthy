@@ -78,6 +78,7 @@ import {
   mergeMembersLists,
   filterOutDeletedMembers,
   filterOutDeletedRedemptions,
+  fetchMemberKeySyncData,
 } from '../utils/syncClient';
 
 interface MemberPortalModalProps {
@@ -524,10 +525,17 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
 
     const normInputPhone = normalizeMalaysianPhone(cleanInput);
 
-    // 1. Always fetch the latest authoritative online store (/api/sync) so registrations,
+    // 1. Always fetch the latest authoritative online store (/api/sync + Supabase app_sync_data) so registrations,
     // package confirmations, password updates, and deletions from any device worldwide are reflected in real time
     let resolvedMembers: MemberAccount[] = filterOutDeletedMembers([...members]);
-    const serverStore = await fetchSyncStore();
+    const [serverStore, directMemberKeyData] = await Promise.all([
+      fetchSyncStore(),
+      fetchMemberKeySyncData(normInputPhone || cleanInput),
+    ]);
+
+    if (directMemberKeyData?.member) {
+      resolvedMembers = mergeMembersLists(resolvedMembers, [directMemberKeyData.member]);
+    }
 
     if (serverStore) {
       const serverDeletedMemIds = serverStore.deletedMemberIds || [];
@@ -549,6 +557,7 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
         [
           ...allRedemptions,
           ...(Array.isArray(serverStore.redemptions) ? serverStore.redemptions : []),
+          ...(Array.isArray(directMemberKeyData?.redemptions) ? directMemberKeyData.redemptions : []),
         ],
         serverDeletedRedIds,
         serverDeletedMemIds

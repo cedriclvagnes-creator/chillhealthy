@@ -63,6 +63,10 @@ import {
   filterOutDeletedMembers,
   filterOutDeletedRedemptions,
   isLegacyDeletedSeedAccount,
+  buildMemberSyncKey,
+  upsertMemberKeySyncData,
+  fetchMemberKeySyncData,
+  subscribeToMemberKeySync,
 } from './utils/syncClient';
 
 function reconcileMenuWithOutOfStockList(
@@ -728,13 +732,77 @@ export default function App() {
     }
   }, []);
 
-  // Subscribe to real-time cross-device & cross-tab updates (SSE + HTTP GET + BroadcastChannel + Visibility)
+  // Subscribe to real-time cross-device & cross-tab updates (Supabase Realtime + SSE + HTTP GET + BroadcastChannel + Visibility)
   useEffect(() => {
     const unsubscribe = subscribeToRealTimeSync((payload) => {
       applyRemoteSyncPayload(payload);
     });
     return () => unsubscribe();
   }, [applyRemoteSyncPayload]);
+
+  // Subscribe to real-time Supabase key-based synchronization (`sync_key` = member phone / member ID)
+  // so any device logged into the same account synchronizes member profile, package balance, bookings, and cart within 1 second
+  const currentMemberSyncKey = currentMember
+    ? buildMemberSyncKey(currentMember.phone || currentMember.memberNumber || currentMember.id)
+    : '';
+
+  useEffect(() => {
+    if (!currentMemberSyncKey) return;
+
+    const unsubscribeMemberKey = subscribeToMemberKeySync(currentMemberSyncKey, (keyPayload) => {
+      if (keyPayload.member && !isLegacyDeletedSeedAccount(keyPayload.member)) {
+        const incomingMember = keyPayload.member;
+        setMembers((prev) => {
+          const merged = mergeMembersLists(prev, [incomingMember], incomingMember);
+          try {
+            localStorage.setItem('chillhealthy_members', JSON.stringify(merged));
+          } catch {}
+          return merged;
+        });
+        setCurrentMember((prevCur) => {
+          if (!prevCur) return incomingMember;
+          const mergedList = mergeMembersLists([prevCur], [incomingMember], incomingMember);
+          const resolvedCur = mergedList[0] || incomingMember;
+          try {
+            localStorage.setItem('chillhealthy_current_member', JSON.stringify(resolvedCur));
+          } catch {}
+          return resolvedCur;
+        });
+      }
+
+      if (Array.isArray(keyPayload.cart)) {
+        setCart((prevCart) => {
+          if (JSON.stringify(prevCart) === JSON.stringify(keyPayload.cart)) return prevCart;
+          try {
+            localStorage.setItem('chillhealthy_cart', JSON.stringify(keyPayload.cart));
+          } catch {}
+          return keyPayload.cart!;
+        });
+      }
+
+      if (Array.isArray(keyPayload.redemptions) && keyPayload.redemptions.length > 0) {
+        setRedemptions((prevReds) => {
+          const map = new Map<string, MealRedemption>();
+          for (const r of prevReds) {
+            if (r && r.id) map.set(r.id, r);
+          }
+          for (const r of keyPayload.redemptions!) {
+            if (r && r.id) {
+              const existing = map.get(r.id);
+              map.set(r.id, existing ? { ...existing, ...r } : r);
+            }
+          }
+          const nextReds = Array.from(map.values());
+          try {
+            localStorage.setItem('chillhealthy_redemptions', JSON.stringify(nextReds));
+          } catch {}
+          return nextReds;
+        });
+      }
+    });
+
+    return () => unsubscribeMemberKey();
+  }, [currentMemberSyncKey]);
 
   // Whenever Member Portal or Back Office opens, immediately pull the latest online synchronization
   useEffect(() => {
@@ -1093,6 +1161,17 @@ export default function App() {
           localStorage.setItem('chillhealthy_current_member', JSON.stringify(found));
           localStorage.setItem('chillhealthy_members', JSON.stringify(candidatePool));
         } catch {}
+
+        const memberKey = buildMemberSyncKey(found.phone || found.memberNumber || found.id);
+        if (memberKey) {
+          void fetchMemberKeySyncData(memberKey).then((remoteKeyData) => {
+            if (remoteKeyData?.cart && Array.isArray(remoteKeyData.cart) && remoteKeyData.cart.length > 0) {
+              setCart(remoteKeyData.cart);
+            } else {
+              void upsertMemberKeySyncData(memberKey, { member: found, cart });
+            }
+          });
+        }
         return true;
       }
       return false;
@@ -1304,7 +1383,23 @@ export default function App() {
     setCurrentMember(updatedMember);
     setMembers(nextMembers);
     setRedemptions(nextRedemptions);
-    void pushSyncStore({ members: nextMembers, redemptions: nextRedemptions });
+    void pushSyncStore({
+      upsertMember: updatedMember,
+      upsertRedemption: newRedemption,
+      members: nextMembers,
+      redemptions: nextRedemptions,
+    });
+    const mKey = buildMemberSyncKey(updatedMember.phone || updatedMember.id);
+    if (mKey) {
+      void upsertMemberKeySyncData(mKey, {
+        member: updatedMember,
+        redemptions: nextRedemptions.filter(
+          (r) =>
+            r.memberId === updatedMember.id ||
+            normalizeMalaysianPhone(r.memberPhone || '') === normalizeMalaysianPhone(updatedMember.phone)
+        ),
+      });
+    }
     return true;
   };
 
@@ -1394,7 +1489,22 @@ export default function App() {
     setCurrentMember(updatedMember);
     setMembers(nextMembers);
     setRedemptions(nextRedemptions);
-    void pushSyncStore({ members: nextMembers, redemptions: nextRedemptions });
+    void pushSyncStore({
+      upsertMember: updatedMember,
+      members: nextMembers,
+      redemptions: nextRedemptions,
+    });
+    const mKey = buildMemberSyncKey(updatedMember.phone || updatedMember.id);
+    if (mKey) {
+      void upsertMemberKeySyncData(mKey, {
+        member: updatedMember,
+        redemptions: nextRedemptions.filter(
+          (r) =>
+            r.memberId === updatedMember.id ||
+            normalizeMalaysianPhone(r.memberPhone || '') === normalizeMalaysianPhone(updatedMember.phone)
+        ),
+      });
+    }
     return true;
   };
 
@@ -2220,6 +2330,20 @@ export default function App() {
     );
   };
 
+  // Helper to sync cart to Supabase under currentMember's sync_key whenever cart changes
+  const syncMemberCartToCloud = (nextCart: CartItem[]) => {
+    if (!currentMember) return;
+    const mKey = buildMemberSyncKey(
+      currentMember.phone || currentMember.memberNumber || currentMember.id
+    );
+    if (mKey) {
+      void upsertMemberKeySyncData(mKey, {
+        member: currentMember,
+        cart: nextCart,
+      });
+    }
+  };
+
   // Cart operations
   const executeAddToCart = (newItem: CartItem) => {
     setCart((prevCart) => {
@@ -2232,12 +2356,16 @@ export default function App() {
           i.notes === newItem.notes
       );
 
+      let nextCart: CartItem[];
       if (existingIdx > -1) {
         const updated = [...prevCart];
         updated[existingIdx].quantity += newItem.quantity;
-        return updated;
+        nextCart = updated;
+      } else {
+        nextCart = [...prevCart, newItem];
       }
-      return [...prevCart, newItem];
+      syncMemberCartToCloud(nextCart);
+      return nextCart;
     });
 
     setIsCartOpen(true);
@@ -2285,8 +2413,8 @@ export default function App() {
   };
 
   const handleUpdateQuantity = (cartItemId: string, delta: number) => {
-    setCart((prev) =>
-      prev
+    setCart((prev) => {
+      const nextCart = prev
         .map((item) => {
           if (item.cartItemId === cartItemId) {
             const newQty = item.quantity + delta;
@@ -2294,21 +2422,24 @@ export default function App() {
           }
           return item;
         })
-        .filter(Boolean) as CartItem[]
-    );
+        .filter(Boolean) as CartItem[];
+      syncMemberCartToCloud(nextCart);
+      return nextCart;
+    });
   };
 
   // If user deletes a main plan, its upsize portion is deleted automatically
   // Standalone upsize cannot exist without a plan
   const handleRemoveItem = (cartItemId: string) => {
     setCart((prev) => {
-      const nextCart = prev.filter(
+      let nextCart = prev.filter(
         (item) => item.cartItemId !== cartItemId && !item.cartItemId.startsWith('upsize-')
       );
       const hasPlan = nextCart.some((i) => i.type === 'plan' || Boolean(i.planDetails));
       if (!hasPlan) {
-        return nextCart.filter((i) => !i.title.toLowerCase().includes('upsize'));
+        nextCart = nextCart.filter((i) => !i.title.toLowerCase().includes('upsize'));
       }
+      syncMemberCartToCloud(nextCart);
       return nextCart;
     });
   };
@@ -2320,6 +2451,7 @@ export default function App() {
 
   const handleOrderCompleted = () => {
     setCart([]);
+    syncMemberCartToCloud([]);
   };
 
   const scrollToSection = (id: string) => {
