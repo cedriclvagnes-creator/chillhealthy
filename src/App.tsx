@@ -1049,22 +1049,27 @@ export default function App() {
         ? filterOutDeletedRedemptions(JSON.parse(latestRedemptionsRaw), savedDelRed, savedDelMem)
         : cleanedRedemptions;
 
-      void pushSyncStore({
-        siteSettings: parsedLocalSettings,
-        packages: latestPackagesRaw ? JSON.parse(latestPackagesRaw) : packages,
-        menuItems: latestMenuRaw ? JSON.parse(latestMenuRaw) : menuItems,
-        members: parsedLocalMembers,
-        redemptions: parsedLocalRedemptions,
-        refundRecords: latestRefundsRaw ? JSON.parse(latestRefundsRaw) : refundRecords,
-        forceBroadcast: true,
-      }).then((serverStore) => {
-        if (serverStore) {
-          applyRemoteSyncPayload(serverStore);
-        } else {
-          void fetchSyncStore().then((fetched) => {
-            if (fetched) applyRemoteSyncPayload(fetched);
-          });
+      // First pull latest online server state so new customer registrations/orders from other devices are merged immediately
+      void fetchSyncStore(false).then((remoteBeforePush) => {
+        if (remoteBeforePush) {
+          applyRemoteSyncPayload(remoteBeforePush);
         }
+        const mergedMembersToPush = remoteBeforePush?.members
+          ? mergeMembersLists(remoteBeforePush.members, parsedLocalMembers, currentMember, savedDelMem)
+          : parsedLocalMembers;
+        void pushSyncStore({
+          siteSettings: parsedLocalSettings,
+          packages: latestPackagesRaw ? JSON.parse(latestPackagesRaw) : packages,
+          menuItems: latestMenuRaw ? JSON.parse(latestMenuRaw) : menuItems,
+          members: mergedMembersToPush,
+          redemptions: parsedLocalRedemptions,
+          refundRecords: latestRefundsRaw ? JSON.parse(latestRefundsRaw) : refundRecords,
+          forceBroadcast: true,
+        }).then((serverStore) => {
+          if (serverStore) {
+            applyRemoteSyncPayload(serverStore);
+          }
+        });
       });
 
       // Update sync timestamp in localStorage to trigger native StorageEvent across all other tabs
@@ -2299,29 +2304,20 @@ export default function App() {
   const handleUpdateMemberAccount = (updatedMember: MemberAccount) => {
     const cleanUpdatedPhone = normalizeMalaysianPhone(updatedMember.phone || '') || (updatedMember.phone || '').replace(/\D/g, '');
     const nowIso = new Date().toISOString();
-    let resolvedMember: MemberAccount = {
+    const resolvedMember: MemberAccount = {
       ...updatedMember,
+      id: updatedMember.id || cleanUpdatedPhone,
       phone: cleanUpdatedPhone || updatedMember.phone,
       memberNumber: updatedMember.memberNumber || cleanUpdatedPhone || updatedMember.phone,
       registeredAt: updatedMember.registeredAt || nowIso,
       updatedAt: nowIso,
     };
 
-    setMembers((prev) => {
-      const next = prev.map((m) => {
-        const cleanMPhone = normalizeMalaysianPhone(m.phone || '') || (m.phone || '').replace(/\D/g, '');
-        if (m.id === updatedMember.id || (cleanUpdatedPhone && cleanMPhone && cleanMPhone === cleanUpdatedPhone)) {
-          resolvedMember = { ...m, ...resolvedMember };
-          return resolvedMember;
-        }
-        return m;
-      });
-      try {
-        localStorage.setItem('chillhealthy_members', JSON.stringify(next));
-      } catch {}
-      void pushSyncStore({ upsertMember: resolvedMember, members: next });
-      return next;
-    });
+    const nextMembers = mergeMembersLists(members, [resolvedMember], resolvedMember);
+    setMembers(nextMembers);
+    try {
+      localStorage.setItem('chillhealthy_members', JSON.stringify(nextMembers));
+    } catch {}
 
     if (
       currentMember &&
@@ -2334,32 +2330,48 @@ export default function App() {
       } catch {}
     }
 
-    // When admin confirms a package, immediately synchronize and confirm all matching package subscription orders in redemptions
-    if (updatedMember.activePackage?.adminConfirmed === true) {
-      const signupNo = updatedMember.activePackage.signupOrderNo;
-      setRedemptions((prev) => {
-        const next = prev.map((r) => {
-          const rPhone = normalizeMalaysianPhone(r.memberPhone || '') || (r.memberPhone || '').replace(/\D/g, '');
-          const isMatch =
-            (signupNo && (r.orderNumber === signupNo || r.id === signupNo)) ||
-            (r.orderType === 'Package Subscription' &&
-              (r.memberId === updatedMember.id || (cleanUpdatedPhone && rPhone === cleanUpdatedPhone)));
-          if (isMatch) {
-            return {
-              ...r,
-              adminConfirmed: true,
-              status: r.status === 'Pending' ? 'Confirmed' : r.status,
-            };
-          }
-          return r;
-        });
-        try {
-          localStorage.setItem('chillhealthy_redemptions', JSON.stringify(next));
-        } catch {}
-        void pushSyncStore({ redemptions: next });
-        return next;
+    let nextRedemptions = redemptions;
+    let confirmedRedemption: MealRedemption | undefined;
+    if (resolvedMember.activePackage?.adminConfirmed === true) {
+      const signupNo = resolvedMember.activePackage.signupOrderNo;
+      nextRedemptions = redemptions.map((r) => {
+        const rPhone = normalizeMalaysianPhone(r.memberPhone || '') || (r.memberPhone || '').replace(/\D/g, '');
+        const isMatch =
+          (signupNo && (r.orderNumber === signupNo || r.id === signupNo)) ||
+          (r.orderType === 'Package Subscription' &&
+            (r.memberId === resolvedMember.id || (cleanUpdatedPhone && rPhone === cleanUpdatedPhone)));
+        if (isMatch) {
+          const updatedR: MealRedemption = {
+            ...r,
+            adminConfirmed: true,
+            status: r.status === 'Pending' ? 'Confirmed' : r.status,
+            ...({ updatedAt: nowIso } as any),
+          };
+          confirmedRedemption = updatedR;
+          return updatedR;
+        }
+        return r;
       });
+      setRedemptions(nextRedemptions);
+      try {
+        localStorage.setItem('chillhealthy_redemptions', JSON.stringify(nextRedemptions));
+      } catch {}
     }
+
+    if (cleanUpdatedPhone) {
+      void upsertMemberKeySyncData(cleanUpdatedPhone, { member: resolvedMember });
+    }
+    void pushSyncStore({
+      upsertMember: resolvedMember,
+      members: nextMembers,
+      ...(confirmedRedemption ? { upsertRedemption: confirmedRedemption } : {}),
+      redemptions: nextRedemptions,
+      forceBroadcast: true,
+    }).then((serverStore) => {
+      if (serverStore) {
+        applyRemoteSyncPayload(serverStore);
+      }
+    });
   };
 
   const handleAddMemberAccount = (newMember: MemberAccount) => {

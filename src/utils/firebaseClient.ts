@@ -228,6 +228,23 @@ function canonicalizeForDedupe(rawJson: string): string {
   return rawJson.replace(/"updatedAt"\s*:\s*"[^"]*"/g, '"updatedAt":""');
 }
 
+function withFirestoreTimeout<T>(promise: Promise<T>, timeoutMs = 1200): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error('resource-exhausted: Firestore operation timed out in backoff queue'));
+    }, timeoutMs);
+    promise
+      .then((val) => {
+        clearTimeout(timer);
+        resolve(val);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
 /**
  * Fetches a single synchronized record from Firestore `/app_sync_data/{syncKey}` with quota circuit-breaking and read cooldown.
  */
@@ -249,7 +266,7 @@ export async function fetchFirebaseSyncKey<T = any>(
 
   const docPath = `${FIREBASE_SYNC_COLLECTION}/${syncKey}`;
   try {
-    const snap = await getDoc(doc(db, FIREBASE_SYNC_COLLECTION, syncKey));
+    const snap = await withFirestoreTimeout(getDoc(doc(db, FIREBASE_SYNC_COLLECTION, syncKey)), 1200);
     if (!snap.exists()) {
       lastFetchedCacheByKey.set(syncKey, { fetchedAt: now, record: null });
       return null;
@@ -312,7 +329,7 @@ export async function upsertFirebaseSyncKey<T = any>(
 
   const docPath = `${FIREBASE_SYNC_COLLECTION}/${syncKey}`;
   try {
-    await setDoc(doc(db, FIREBASE_SYNC_COLLECTION, syncKey), record);
+    await withFirestoreTimeout(setDoc(doc(db, FIREBASE_SYNC_COLLECTION, syncKey), record), 1200);
     lastWrittenPayloadByKey.set(syncKey, canonicalPayload);
     lastFetchedCacheByKey.set(syncKey, {
       fetchedAt: Date.now(),

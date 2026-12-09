@@ -1227,85 +1227,7 @@ export async function pushSyncToServer(payload: SyncStorePayload): Promise<SyncS
     }
   }
 
-  // 3. Upsert dedicated QR photo doc + global store doc in Firebase Firestore (`app_sync_data`)
-  const firebasePromise = (async (): Promise<SyncStorePayload | null> => {
-    try {
-      // If paymentQrUrl or clearPaymentQr is updated, persist to dedicated QR document so large QR photos sync cleanly across devices
-      if (
-        stampedPayload.clearPaymentQr ||
-        (stampedPayload.siteSettings &&
-          stampedPayload.siteSettings.paymentQrUrl !== undefined)
-      ) {
-        const nextQr = stampedPayload.clearPaymentQr
-          ? ''
-          : stampedPayload.siteSettings?.paymentQrUrl === '/duitnow-qr-chillhealthy.svg'
-          ? ''
-          : stampedPayload.siteSettings?.paymentQrUrl || '';
-        await upsertFirebaseSyncKey(
-          FIREBASE_QR_SYNC_KEY,
-          {
-            paymentQrUrl: nextQr,
-            paymentQrMargin: stampedPayload.siteSettings?.paymentQrMargin ?? 4,
-            paymentQrScale: stampedPayload.siteSettings?.paymentQrScale ?? 100,
-            updatedAt: nowIso,
-          },
-          SYNC_CLIENT_ID
-        );
-      }
-
-      const existingFbRow = await fetchFirebaseSyncKey<SyncStorePayload>(GLOBAL_STORE_SYNC_KEY);
-      const mergedForFirebase = existingFbRow?.payload
-        ? mergeSyncPayloads([existingFbRow.payload, stampedPayload]) || stampedPayload
-        : stampedPayload;
-
-      // Keep global store doc compact by offloading oversized base64 QR strings (>120KB) to FIREBASE_QR_SYNC_KEY
-      const compactForGlobalDoc: SyncStorePayload = {
-        ...mergedForFirebase,
-        ...(mergedForFirebase.siteSettings
-          ? {
-              siteSettings: {
-                ...mergedForFirebase.siteSettings,
-                paymentQrUrl:
-                  mergedForFirebase.siteSettings.paymentQrUrl &&
-                  mergedForFirebase.siteSettings.paymentQrUrl.length > 120000
-                    ? '__FIREBASE_QR_DOC__'
-                    : mergedForFirebase.siteSettings.paymentQrUrl,
-              },
-            }
-          : {}),
-      };
-
-      await upsertFirebaseSyncKey<SyncStorePayload>(
-        GLOBAL_STORE_SYNC_KEY,
-        compactForGlobalDoc,
-        SYNC_CLIENT_ID
-      );
-      return mergedForFirebase;
-    } catch (err) {
-      console.warn('[Firebase Sync] Error pushing global store:', err);
-      return null;
-    }
-  })();
-
-  // 4. Upsert global store row in Supabase (`sync_key = 'chillhealthy_global_store'`) if configured
-  const supabasePromise = (async (): Promise<SyncStorePayload | null> => {
-    if (!isSupabaseConfigured()) return null;
-    try {
-      const existingRow = await fetchSupabaseSyncKey<SyncStorePayload>(GLOBAL_STORE_SYNC_KEY);
-      const mergedForSupabase = existingRow?.payload
-        ? mergeSyncPayloads([existingRow.payload, stampedPayload]) || stampedPayload
-        : stampedPayload;
-      const saved = await upsertSupabaseSyncKey<SyncStorePayload>(
-        GLOBAL_STORE_SYNC_KEY,
-        mergedForSupabase
-      );
-      return saved?.payload || mergedForSupabase;
-    } catch {
-      return null;
-    }
-  })();
-
-  // 5. Persist & broadcast via all backend endpoints (both local and live/dev peer)
+  // 3. Persist & broadcast immediately via backend endpoints (/api/sync) so all connected devices receive updates in real time
   const endpoints = getSyncEndpoints();
   const bodyStr = JSON.stringify({
     ...stampedPayload,
@@ -1333,24 +1255,77 @@ export async function pushSyncToServer(payload: SyncStorePayload): Promise<SyncS
     } catch {
       if (timer) clearTimeout(timer);
       if (attempt < 2 && url === '/api/sync') {
-        await new Promise((r) => setTimeout(r, 400));
+        await new Promise((r) => setTimeout(r, 300));
         return postToEndpoint(url, attempt + 1);
       }
       return null;
     }
   };
 
-  const [firebaseStore, supabaseStore, ...endpointResults] = await Promise.all([
-    firebasePromise,
-    supabasePromise,
-    ...endpoints.map((ep) => postToEndpoint(ep)),
-  ]);
+  const endpointResults = await Promise.all(endpoints.map((ep) => postToEndpoint(ep)));
+  const validEndpointStores = endpointResults.filter((s): s is SyncStorePayload => Boolean(s));
+  const authoritativeStore =
+    mergeSyncPayloads(validEndpointStores.length > 0 ? validEndpointStores : [stampedPayload]) ||
+    stampedPayload;
 
-  const returnedStores = [firebaseStore, supabaseStore, ...endpointResults].filter(
-    (s): s is SyncStorePayload => Boolean(s)
-  );
+  // 4. Mirror authoritative store to Firebase Firestore & Supabase asynchronously in background (0 pre-write read units consumed)
+  void (async () => {
+    try {
+      if (
+        stampedPayload.clearPaymentQr ||
+        (stampedPayload.siteSettings &&
+          stampedPayload.siteSettings.paymentQrUrl !== undefined)
+      ) {
+        const nextQr = stampedPayload.clearPaymentQr
+          ? ''
+          : stampedPayload.siteSettings?.paymentQrUrl === '/duitnow-qr-chillhealthy.svg'
+          ? ''
+          : stampedPayload.siteSettings?.paymentQrUrl || '';
+        await upsertFirebaseSyncKey(
+          FIREBASE_QR_SYNC_KEY,
+          {
+            paymentQrUrl: nextQr,
+            paymentQrMargin: stampedPayload.siteSettings?.paymentQrMargin ?? 4,
+            paymentQrScale: stampedPayload.siteSettings?.paymentQrScale ?? 100,
+            updatedAt: nowIso,
+          },
+          SYNC_CLIENT_ID
+        );
+      }
 
-  return mergeSyncPayloads(returnedStores);
+      const compactForGlobalDoc: SyncStorePayload = {
+        ...authoritativeStore,
+        ...(authoritativeStore.siteSettings
+          ? {
+              siteSettings: {
+                ...authoritativeStore.siteSettings,
+                paymentQrUrl:
+                  authoritativeStore.siteSettings.paymentQrUrl &&
+                  authoritativeStore.siteSettings.paymentQrUrl.length > 120000
+                    ? '__FIREBASE_QR_DOC__'
+                    : authoritativeStore.siteSettings.paymentQrUrl,
+              },
+            }
+          : {}),
+      };
+
+      await upsertFirebaseSyncKey<SyncStorePayload>(
+        GLOBAL_STORE_SYNC_KEY,
+        compactForGlobalDoc,
+        SYNC_CLIENT_ID
+      );
+    } catch {
+      // ignore background Firebase write error
+    }
+  })();
+
+  if (isSupabaseConfigured()) {
+    void upsertSupabaseSyncKey<SyncStorePayload>(GLOBAL_STORE_SYNC_KEY, authoritativeStore).catch(
+      () => {}
+    );
+  }
+
+  return authoritativeStore;
 }
 
 /**
@@ -1562,14 +1537,22 @@ export function subscribeToRealtimeSync(
     }
   );
 
-  // 3. Immediately fetch authoritative merged state on startup (including cloud docs once)
-  void fetchSyncFromServer(true).then((store) => {
-    if (!isDisposed && store) {
-      if (store.siteSettings?.paymentQrUrl) {
-        latestQrCache = store.siteSettings.paymentQrUrl;
+  // 3. Immediately fetch fast authoritative server state on startup, followed by optional cloud reconciliation
+  void fetchSyncFromServer(false).then((fastStore) => {
+    if (!isDisposed && fastStore) {
+      if (fastStore.siteSettings?.paymentQrUrl) {
+        latestQrCache = fastStore.siteSettings.paymentQrUrl;
       }
-      onReceiveStore(store, true);
+      onReceiveStore(fastStore, true);
     }
+    void fetchSyncFromServer(true).then((cloudStore) => {
+      if (!isDisposed && cloudStore) {
+        if (cloudStore.siteSettings?.paymentQrUrl) {
+          latestQrCache = cloudStore.siteSettings.paymentQrUrl;
+        }
+        onReceiveStore(cloudStore, false);
+      }
+    });
   });
 
   // 4. Connect Express SSE stream (with automatic fallback to public cloud sync origin for static hosts)
@@ -1607,7 +1590,7 @@ export function subscribeToRealtimeSync(
           useRemoteStreamFallback = true;
         }
         if (!isDisposed) {
-          reconnectTimer = setTimeout(connectSSE, 2500);
+          reconnectTimer = setTimeout(connectSSE, 2000);
         }
       };
     } catch {
@@ -1639,7 +1622,7 @@ export function subscribeToRealtimeSync(
   window.addEventListener('focus', handleVisibilityOrFocus);
   document.addEventListener('visibilitychange', handleVisibilityOrFocus);
 
-  // 7. Fast 2.5-second live poll against /api/sync (0 Firestore quota used) so registrations & package orders update Back Office in real time
+  // 7. Fast 1.5-second live poll against /api/sync (0 Firestore quota used) so registrations & package orders update Back Office in real time
   const pollInterval = setInterval(() => {
     if (document.visibilityState === 'visible') {
       void fetchSyncFromServer(false).then((store) => {
@@ -1648,7 +1631,7 @@ export function subscribeToRealtimeSync(
         }
       });
     }
-  }, 2500);
+  }, 1500);
 
   return () => {
     isDisposed = true;
