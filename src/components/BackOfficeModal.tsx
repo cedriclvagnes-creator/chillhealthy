@@ -77,12 +77,15 @@ import {
   RedemptionCalendarPicker,
   formatLocalYMD,
   isWeekendDateStr,
+  getNextValidWorkdayStr,
+  getMalaysiaTimeCutoffInfo,
 } from './RedemptionCalendarPicker';
 import {
   buildWhatsAppUrl,
   OFFICIAL_WA_DISPLAY,
   buildCustomerWhatsAppAutoReplyUrl,
   buildOrderConfirmationAutoReply,
+  generateUniqueOrderNumber,
 } from '../utils/whatsapp';
 import { DuitNowPaymentCard } from './DuitNowPaymentCard';
 import { OfficialReceiptModal } from './OfficialReceiptModal';
@@ -131,6 +134,7 @@ interface BackOfficeModalProps {
   refundRecords?: MealDeletionRefundRecord[];
   onSaveOfficialReceipt?: (receipt: OfficialReceipt) => void;
   onSynchronizeData?: () => void;
+  onAdminRedeemMeal?: (redemption: Omit<MealRedemption, 'id' | 'createdAt' | 'status'>) => boolean;
 }
 
 export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
@@ -161,6 +165,7 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
   refundRecords = [],
   onSaveOfficialReceipt,
   onSynchronizeData,
+  onAdminRedeemMeal,
 }) => {
   // Stored admin credentials in localStorage (configurable by admin)
   const [adminCredentials, setAdminCredentials] = useState<{ username: string; password: string }>(() => {
@@ -542,6 +547,169 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
       onUpdateMemberAccount(updatedMem);
     }
     triggerToast(`✓ Saved Official Receipt #${savedReceipt.receiptNumber}!`);
+  };
+
+  // Back Office Admin: Order Meal for Customer (Post-5PM Cutoff Override)
+  const [isAdminMealOrderExpanded, setIsAdminMealOrderExpanded] = useState<boolean>(true);
+  const [adminMealMemberId, setAdminMealMemberId] = useState<string>('');
+  const [adminMealDate, setAdminMealDate] = useState<string>(() =>
+    getNextValidWorkdayStr(1, siteSettings.disabledDeliveryDates || [], false)
+  );
+  const [adminMealDishId, setAdminMealDishId] = useState<string>(() => menuItems[0]?.id || '');
+  const [adminMealSlot, setAdminMealSlot] = useState<'Lunch (10:00 AM – 2:00 PM)' | 'Dinner (3:00 PM – 7:00 PM)'>(
+    'Lunch (10:00 AM – 2:00 PM)'
+  );
+  const [adminMealQty, setAdminMealQty] = useState<number>(1);
+  const [adminMealAddrSlot, setAdminMealAddrSlot] = useState<1 | 2>(1);
+  const [adminMealNotes, setAdminMealNotes] = useState<string>('');
+  const [adminMealLastBooked, setAdminMealLastBooked] = useState<{
+    orderNo: string;
+    memberName: string;
+    memberPhone: string;
+    deliveryDate: string;
+    mealName: string;
+    mealNameZh: string;
+    qty: number;
+    slot: string;
+    address: string;
+    remainingAfter: number;
+  } | null>(null);
+
+  const handleOpenAdminMealOrderForMember = (mem?: MemberAccount) => {
+    const target = mem || members.find((m) => m.activePackage && m.activePackage.remainingMeals > 0) || members[0];
+    if (target) {
+      setAdminMealMemberId(target.id);
+      setAdminMealNotes(target.dietaryPreferences || '');
+    }
+    setAdminMealDate(getNextValidWorkdayStr(1, siteSettings.disabledDeliveryDates || [], false));
+    if (!adminMealDishId && menuItems[0]) {
+      setAdminMealDishId(menuItems[0].id);
+    }
+    setAdminMealQty(1);
+    setAdminMealAddrSlot(1);
+    setAdminMealLastBooked(null);
+    setIsAdminMealOrderExpanded(true);
+    setActiveTab('redemptions');
+    setRedemptionSubView('active');
+  };
+
+  const handleAdminSubmitMealOrderForCustomer = () => {
+    const targetMember =
+      members.find((m) => m.id === adminMealMemberId || m.phone === adminMealMemberId) ||
+      members.find((m) => m.activePackage && m.activePackage.remainingMeals > 0) ||
+      members[0];
+
+    if (!targetMember) {
+      triggerToast('⚠️ Please select a customer account.');
+      return;
+    }
+    if (!targetMember.activePackage || targetMember.activePackage.remainingMeals < adminMealQty) {
+      triggerToast(
+        language === 'en'
+          ? `⚠️ ${targetMember.name} only has ${targetMember.activePackage?.remainingMeals || 0} meals remaining.`
+          : `⚠️ ${targetMember.name} 仅剩 ${targetMember.activePackage?.remainingMeals || 0} 餐可用。`
+      );
+      return;
+    }
+    if (!adminMealDate || isWeekendDateStr(adminMealDate)) {
+      triggerToast(
+        language === 'en'
+          ? '⚠️ Please select a valid Monday–Friday workday (Saturday & Sunday are OFF).'
+          : '⚠️ 请选择周一至周五工作日（周六与周日不送餐）。'
+      );
+      return;
+    }
+
+    const selectedDish = menuItems.find((m) => m.id === adminMealDishId) || menuItems[0];
+    if (!selectedDish) {
+      triggerToast('⚠️ Please select a meal dish.');
+      return;
+    }
+
+    const useSecondAddr = adminMealAddrSlot === 2 && Boolean(targetMember.address2);
+    const chosenAddress = useSecondAddr ? targetMember.address2! : targetMember.address;
+    const chosenArea = useSecondAddr ? targetMember.area2 || targetMember.area : targetMember.area;
+    const chosenPostal = useSecondAddr ? targetMember.postalCode2 || targetMember.postalCode : targetMember.postalCode;
+
+    const orderNo = generateUniqueOrderNumber('CH');
+    const redemptionPayload: Omit<MealRedemption, 'id' | 'createdAt' | 'status'> = {
+      orderNumber: orderNo,
+      orderType: 'Meal Plan Redemption',
+      memberId: targetMember.id,
+      memberName: targetMember.name,
+      memberPhone: targetMember.phone,
+      deliveryDate: adminMealDate,
+      deliverySlot: adminMealSlot,
+      deliveryAddress: chosenAddress,
+      area: chosenArea,
+      postalCode: chosenPostal,
+      mealId: selectedDish.id,
+      mealName: selectedDish.name,
+      mealNameZh: selectedDish.nameZh,
+      mealImage: selectedDish.image,
+      quantity: adminMealQty,
+      dietaryNotes: adminMealNotes,
+      recipeStandard: 'Standard Chef Recipe',
+      adminConfirmed: true,
+    };
+
+    const ok = onAdminRedeemMeal ? onAdminRedeemMeal(redemptionPayload) : false;
+    const nowIso = new Date().toISOString();
+    const newTicket: MealRedemption = {
+      ...redemptionPayload,
+      id: orderNo,
+      status: 'Confirmed',
+      adminConfirmed: true,
+      createdAt: nowIso,
+    };
+
+    const remainingAfter = Math.max(0, targetMember.activePackage.remainingMeals - adminMealQty);
+    const updatedTargetMember: MemberAccount = {
+      ...targetMember,
+      updatedAt: nowIso,
+      activePackage: {
+        ...targetMember.activePackage,
+        remainingMeals: remainingAfter,
+      },
+      creditsHistory: [
+        {
+          id: `cr-${Date.now()}`,
+          date: nowIso.split('T')[0],
+          type: 'redeem',
+          amount: -adminMealQty,
+          note: `Redeemed ${adminMealQty}x ${selectedDish.name} for ${adminMealDate} [#${orderNo}] (Ordered by Back Office)`,
+        },
+        ...(targetMember.creditsHistory || []),
+      ],
+    };
+
+    if (!ok && onUpdateMemberAccount) {
+      onUpdateMemberAccount(updatedTargetMember);
+      void pushSyncStore({
+        upsertMember: updatedTargetMember,
+        upsertRedemption: newTicket,
+        forceBroadcast: true,
+      });
+    }
+
+    setAdminMealLastBooked({
+      orderNo,
+      memberName: targetMember.name,
+      memberPhone: targetMember.phone,
+      deliveryDate: adminMealDate,
+      mealName: selectedDish.name,
+      mealNameZh: selectedDish.nameZh,
+      qty: adminMealQty,
+      slot: adminMealSlot,
+      address: `${chosenAddress}, ${chosenArea}`,
+      remainingAfter,
+    });
+
+    triggerToast(
+      language === 'en'
+        ? `✓ Ordered ${adminMealQty}x ${selectedDish.name} for ${targetMember.name} on ${adminMealDate} (#${orderNo})`
+        : `✓ 已为 ${targetMember.name} 成功代订 ${adminMealDate} 餐点：${adminMealQty}x ${selectedDish.nameZh} (#${orderNo})`
+    );
   };
 
   const handleOpenOrderGenerator = (mem?: MemberAccount) => {
@@ -3890,6 +4058,318 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
 
                     {redemptionSubView === 'active' ? (
                       <>
+                        {/* BACK OFFICE CONCIERGE: ORDER MEAL FOR CUSTOMER (Bypasses Customer 5:00 PM Cutoff for Tomorrow) */}
+                        {(() => {
+                          const cutoffNow = getMalaysiaTimeCutoffInfo();
+                          const selectedAdminMember =
+                            members.find((m) => m.id === adminMealMemberId || m.phone === adminMealMemberId) ||
+                            members.find((m) => m.activePackage && m.activePackage.remainingMeals > 0) ||
+                            members[0] ||
+                            null;
+                          const tomorrowWorkday = getNextValidWorkdayStr(1, siteSettings.disabledDeliveryDates || [], false);
+                          const afterTomorrowWorkday = getNextValidWorkdayStr(2, siteSettings.disabledDeliveryDates || [], false);
+
+                          return (
+                            <div className="bg-gradient-to-br from-emerald-50 via-white to-amber-50/40 border-2 border-emerald-600/80 rounded-3xl p-4 sm:p-5 shadow-sm space-y-4">
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                <div className="space-y-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="px-2.5 py-0.5 rounded-full bg-emerald-700 text-white text-[11px] font-black uppercase tracking-wider">
+                                      {language === 'en' ? 'Back Office Concierge Override' : '后台专属代客点餐通道'}
+                                    </span>
+                                    <span className="px-2.5 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-300 text-[11px] font-extrabold">
+                                      {language === 'en'
+                                        ? `Customer 5:00 PM Cutoff Active (${cutoffNow.formattedTime} MYT)`
+                                        : `客户下午 5:00 截单已生效 (${cutoffNow.formattedTime})`}
+                                    </span>
+                                  </div>
+                                  <h4 className="font-heading font-black text-base sm:text-lg text-stone-900">
+                                    {language === 'en'
+                                      ? '🍱 Order Meal for Customer (Back Office — Allowed After 5:00 PM for Tomorrow)'
+                                      : '🍱 后台代客点餐 / 兑换餐点（客户下午5点后无法自订明日餐，仅限后台代订）'}
+                                  </h4>
+                                  <p className="text-xs text-stone-600">
+                                    {language === 'en'
+                                      ? 'After 5:00 PM today, customers are blocked from redeeming meals for tomorrow and are instructed to WhatsApp us. Use this panel to place tomorrow’s meal order on behalf of any customer.'
+                                      : '每日下午 5:00 后客户日历已自动关闭明日订餐（客户仅能订后天起餐点或 WhatsApp 联系我们）。管理员可在此直接为客户代订明日或任意工作日的餐点，系统将自动扣减客户餐券并实时同步！'}
+                                  </p>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={() => setIsAdminMealOrderExpanded((prev) => !prev)}
+                                  className="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs shrink-0 cursor-pointer shadow-xs"
+                                >
+                                  {isAdminMealOrderExpanded
+                                    ? language === 'en'
+                                      ? 'Hide Order Form'
+                                      : '收起代订表单'
+                                    : language === 'en'
+                                    ? '+ Order Meal for Customer'
+                                    : '+ 展开后台代客点餐'}
+                                </button>
+                              </div>
+
+                              {isAdminMealOrderExpanded && (
+                                <div className="pt-3 border-t border-emerald-200/80 space-y-4">
+                                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                                    {/* Left Column: Customer Selection, Dish, Slot, Quantity, Address */}
+                                    <div className="space-y-3">
+                                      {/* 1. Select Customer Account */}
+                                      <div>
+                                        <label className="text-xs font-extrabold text-stone-800 block mb-1">
+                                          1. {language === 'en' ? 'Select Customer Account *' : '选择客户会员账户 *'}
+                                        </label>
+                                        <select
+                                          value={selectedAdminMember?.id || ''}
+                                          onChange={(e) => {
+                                            const found = members.find((m) => m.id === e.target.value);
+                                            setAdminMealMemberId(e.target.value);
+                                            if (found) {
+                                              setAdminMealNotes(found.dietaryPreferences || '');
+                                              setAdminMealAddrSlot(1);
+                                            }
+                                          }}
+                                          className="w-full text-xs px-3 py-2.5 rounded-xl border border-stone-300 bg-white font-bold text-stone-900 focus:ring-2 focus:ring-emerald-600 focus:outline-none"
+                                        >
+                                          {members.map((m) => (
+                                            <option key={m.id} value={m.id}>
+                                              {m.name} ({m.phone}) — {m.activePackage ? `${m.activePackage.remainingMeals}/${m.activePackage.totalMeals} meals left (${m.activePackage.planName})` : 'No Active Package'}
+                                            </option>
+                                          ))}
+                                        </select>
+                                      </div>
+
+                                      {/* 2. Select Dish */}
+                                      <div>
+                                        <label className="text-xs font-extrabold text-stone-800 block mb-1">
+                                          2. {language === 'en' ? 'Select Meal Dish *' : '选择预订餐品 *'}
+                                        </label>
+                                        <select
+                                          value={adminMealDishId || menuItems[0]?.id || ''}
+                                          onChange={(e) => setAdminMealDishId(e.target.value)}
+                                          className="w-full text-xs px-3 py-2.5 rounded-xl border border-stone-300 bg-white font-bold text-stone-900 focus:ring-2 focus:ring-emerald-600 focus:outline-none"
+                                        >
+                                          {menuItems.map((dish) => (
+                                            <option key={dish.id} value={dish.id}>
+                                              {dish.name} / {dish.nameZh} ({dish.calories} kcal · {dish.protein}g protein)
+                                            </option>
+                                          ))}
+                                        </select>
+                                      </div>
+
+                                      {/* 3. Delivery Slot & Meal Quantity */}
+                                      <div className="grid grid-cols-2 gap-2.5">
+                                        <div>
+                                          <label className="text-xs font-extrabold text-stone-800 block mb-1">
+                                            3. {language === 'en' ? 'Delivery Slot *' : '送餐时段 *'}
+                                          </label>
+                                          <select
+                                            value={adminMealSlot}
+                                            onChange={(e) =>
+                                              setAdminMealSlot(
+                                                e.target.value as 'Lunch (10:00 AM – 2:00 PM)' | 'Dinner (3:00 PM – 7:00 PM)'
+                                              )
+                                            }
+                                            className="w-full text-xs px-3 py-2.5 rounded-xl border border-stone-300 bg-white font-bold text-stone-900"
+                                          >
+                                            <option value="Lunch (10:00 AM – 2:00 PM)">🍱 Lunch (10:00 AM – 2:00 PM)</option>
+                                            <option value="Dinner (3:00 PM – 7:00 PM)">🍲 Dinner (3:00 PM – 7:00 PM)</option>
+                                          </select>
+                                        </div>
+
+                                        <div>
+                                          <label className="text-xs font-extrabold text-stone-800 block mb-1">
+                                            4. {language === 'en' ? 'Quantity (Meals) *' : '份数 (扣减餐数) *'}
+                                          </label>
+                                          <select
+                                            value={adminMealQty}
+                                            onChange={(e) => setAdminMealQty(Number(e.target.value) || 1)}
+                                            className="w-full text-xs px-3 py-2.5 rounded-xl border border-stone-300 bg-white font-bold text-stone-900"
+                                          >
+                                            {[1, 2, 3, 4, 5].map((q) => (
+                                              <option key={q} value={q}>
+                                                {q} {language === 'en' ? (q === 1 ? 'Meal' : 'Meals') : '份'}
+                                              </option>
+                                            ))}
+                                          </select>
+                                        </div>
+                                      </div>
+
+                                      {/* 5. Delivery Address Selector (Address 1 vs Address 2) */}
+                                      {selectedAdminMember && (
+                                        <div>
+                                          <label className="text-xs font-extrabold text-stone-800 block mb-1">
+                                            5. {language === 'en' ? 'Customer Delivery Address *' : '客户送餐地址 *'}
+                                          </label>
+                                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                            <button
+                                              type="button"
+                                              onClick={() => setAdminMealAddrSlot(1)}
+                                              className={`p-2.5 rounded-xl border text-left text-[11px] transition-all cursor-pointer ${
+                                                adminMealAddrSlot === 1
+                                                  ? 'bg-emerald-700 text-white border-emerald-700 font-bold'
+                                                  : 'bg-white text-stone-700 border-stone-200 hover:border-emerald-400'
+                                              }`}
+                                            >
+                                              <span className="block font-extrabold">Address 1 (Primary)</span>
+                                              <span className="block truncate opacity-90">
+                                                {selectedAdminMember.address}, {selectedAdminMember.area}
+                                              </span>
+                                            </button>
+
+                                            {selectedAdminMember.address2 && (
+                                              <button
+                                                type="button"
+                                                onClick={() => setAdminMealAddrSlot(2)}
+                                                className={`p-2.5 rounded-xl border text-left text-[11px] transition-all cursor-pointer ${
+                                                  adminMealAddrSlot === 2
+                                                    ? 'bg-emerald-700 text-white border-emerald-700 font-bold'
+                                                    : 'bg-white text-stone-700 border-stone-200 hover:border-emerald-400'
+                                                }`}
+                                              >
+                                                <span className="block font-extrabold">Address 2 (Secondary)</span>
+                                                <span className="block truncate opacity-90">
+                                                  {selectedAdminMember.address2}, {selectedAdminMember.area2 || selectedAdminMember.area}
+                                                </span>
+                                              </button>
+                                            )}
+                                          </div>
+                                        </div>
+                                      )}
+
+                                      {/* 6. Dietary Notes */}
+                                      <div>
+                                        <label className="text-xs font-extrabold text-stone-800 block mb-1">
+                                          6. {language === 'en' ? 'Dietary Notes / Admin Remarks' : '忌口备注 / 后台代订备注'}
+                                        </label>
+                                        <input
+                                          type="text"
+                                          value={adminMealNotes}
+                                          onChange={(e) => setAdminMealNotes(e.target.value)}
+                                          placeholder={
+                                            language === 'en'
+                                              ? 'Optional dietary notes (e.g. No spicy, less salt, ordered via WhatsApp after 5PM)'
+                                              : '选填忌口或代订备注（例如：少盐、客户5点后通过 WhatsApp 联系后台代订）'
+                                          }
+                                          className="w-full text-xs px-3 py-2 rounded-xl border border-stone-300 bg-white"
+                                        />
+                                      </div>
+                                    </div>
+
+                                    {/* Right Column: Back Office Delivery Date Calendar (No 5PM Cutoff, Tomorrow Open!) */}
+                                    <div className="space-y-3">
+                                      <div>
+                                        <div className="flex items-center justify-between mb-1">
+                                          <label className="text-xs font-extrabold text-stone-800">
+                                            {language === 'en'
+                                              ? 'Delivery Date (Back Office Override — Tomorrow Open After 5PM) *'
+                                              : '送餐日期 (后台特权 — 下午5点后仍可代订明日餐点) *'}
+                                          </label>
+                                          <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
+                                            {language === 'en' ? 'Admin 5PM Bypass' : '不受5点截单限制'}
+                                          </span>
+                                        </div>
+
+                                        {/* Quick Date Buttons for Tomorrow & Next Workdays */}
+                                        <div className="flex flex-wrap gap-1.5 mb-2">
+                                          <button
+                                            type="button"
+                                            onClick={() => setAdminMealDate(tomorrowWorkday)}
+                                            className={`px-3 py-1.5 rounded-xl text-xs font-extrabold border transition-all cursor-pointer ${
+                                              adminMealDate === tomorrowWorkday
+                                                ? 'bg-emerald-700 text-white border-emerald-700 shadow-xs'
+                                                : 'bg-white text-emerald-900 border-emerald-300 hover:bg-emerald-50'
+                                            }`}
+                                          >
+                                            ⚡ {language === 'en' ? `Next Workday / Tomorrow (${tomorrowWorkday})` : `下一工作日 / 明日 (${tomorrowWorkday})`}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => setAdminMealDate(afterTomorrowWorkday)}
+                                            className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
+                                              adminMealDate === afterTomorrowWorkday
+                                                ? 'bg-emerald-700 text-white border-emerald-700 shadow-xs'
+                                                : 'bg-white text-stone-700 border-stone-300 hover:bg-stone-50'
+                                            }`}
+                                          >
+                                            {language === 'en' ? `After Tomorrow (${afterTomorrowWorkday})` : `后天工作日 (${afterTomorrowWorkday})`}
+                                          </button>
+                                        </div>
+
+                                        <RedemptionCalendarPicker
+                                          value={adminMealDate}
+                                          onChange={(dStr) => {
+                                            if (!isWeekendDateStr(dStr)) {
+                                              setAdminMealDate(dStr);
+                                            }
+                                          }}
+                                          language={language}
+                                          minDate={cutoffNow.todayStr}
+                                          disabledDates={siteSettings.disabledDeliveryDates || []}
+                                          defaultExpanded={false}
+                                          compact={true}
+                                          enforce5pmCutoff={false}
+                                        />
+                                      </div>
+
+                                      {/* Submit Button */}
+                                      <button
+                                        type="button"
+                                        onClick={handleAdminSubmitMealOrderForCustomer}
+                                        className="w-full py-3.5 px-4 rounded-2xl bg-emerald-700 hover:bg-emerald-800 text-white font-black text-xs sm:text-sm shadow-md transition-all cursor-pointer flex items-center justify-center gap-2"
+                                      >
+                                        <CheckCircle className="w-4 h-4" />
+                                        <span>
+                                          {language === 'en'
+                                            ? `Confirm & Order Meal for ${selectedAdminMember?.name || 'Customer'} (${adminMealDate})`
+                                            : `确认代客下单：为 ${selectedAdminMember?.name || '客户'} 预订 (${adminMealDate})`}
+                                        </span>
+                                      </button>
+
+                                      {/* Instant Confirmation & WhatsApp Reply Box after Back Office places order */}
+                                      {adminMealLastBooked && (
+                                        <div className="p-3.5 rounded-2xl bg-emerald-900 text-white space-y-2 shadow-sm">
+                                          <div className="flex items-center justify-between gap-2">
+                                            <span className="text-xs font-black text-emerald-300">
+                                              ✓ {language === 'en' ? 'Back Office Meal Order Confirmed!' : '后台代客订餐已成功同步！'}
+                                            </span>
+                                            <span className="font-mono text-xs font-extrabold bg-emerald-800 px-2 py-0.5 rounded border border-emerald-600">
+                                              #{adminMealLastBooked.orderNo}
+                                            </span>
+                                          </div>
+                                          <p className="text-[11px] text-emerald-100 leading-snug">
+                                            <strong>{adminMealLastBooked.memberName}</strong> ({adminMealLastBooked.memberPhone}) ·{' '}
+                                            <strong>{adminMealLastBooked.qty}x {adminMealLastBooked.mealName}</strong> on{' '}
+                                            <strong>{adminMealLastBooked.deliveryDate}</strong> ({adminMealLastBooked.slot}). Remaining balance:{' '}
+                                            <strong>{adminMealLastBooked.remainingAfter} meals</strong>.
+                                          </p>
+                                          <a
+                                            href={buildWhatsAppUrl(
+                                              adminMealLastBooked.memberPhone,
+                                              `Hi ${adminMealLastBooked.memberName}, our Back Office has placed your meal order for ${adminMealLastBooked.deliveryDate}!\n\nOrder No: #${adminMealLastBooked.orderNo}\nMeal: ${adminMealLastBooked.qty}x ${adminMealLastBooked.mealName} (${adminMealLastBooked.mealNameZh})\nDelivery Slot: ${adminMealLastBooked.slot}\nAddress: ${adminMealLastBooked.address}\nRemaining Balance: ${adminMealLastBooked.remainingAfter} meals\n\nYour delivery log has been updated in real time!`
+                                            )}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            className="inline-flex items-center justify-center gap-1.5 w-full py-2 px-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-stone-950 font-black text-xs transition-all cursor-pointer"
+                                          >
+                                            <MessageCircle className="w-3.5 h-3.5" />
+                                            <span>
+                                              {language === 'en'
+                                                ? 'Send WhatsApp Confirmation to Customer'
+                                                : '一键发送 WhatsApp 订餐确认给客户'}
+                                            </span>
+                                          </a>
+                                        </div>
+                                      )}
+                                    </div>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
+
                         {/* Daily 5:00 PM Member Order Status Excel Report Card */}
                         <div className="bg-emerald-950 text-white p-5 rounded-3xl border border-emerald-800 shadow-md flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                       <div className="space-y-1.5 max-w-xl">
@@ -3902,11 +4382,11 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                             <span>Cutoff: 17:00 (5:00 PM MYT)</span>
                           </span>
                           <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                            new Date().getHours() >= 17
+                            getMalaysiaTimeCutoffInfo().isAfter5PM
                               ? 'bg-emerald-600 text-white'
                               : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
                           }`}>
-                            {new Date().getHours() >= 17 ? '🟢 Cutoff Reached (Post-5PM)' : '⏰ Open Until 5:00 PM'}
+                            {getMalaysiaTimeCutoffInfo().isAfter5PM ? '🟢 Cutoff Reached (Post-5PM)' : '⏰ Open Until 5:00 PM'}
                           </span>
                         </div>
                         <h4 className="font-heading font-black text-base sm:text-lg text-white">
@@ -6585,8 +7065,22 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                               })()}
                             </div>
 
-                            {/* Bottom Controls: Quick adjustments & Edit & WhatsApp */}
+                            {/* Bottom Controls: Quick Order Meal for Customer & Credit Adjustments & Edit & WhatsApp */}
                             <div className="space-y-2 pt-2 border-t border-stone-100">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenAdminMealOrderForMember(mem)}
+                                className="w-full py-2 px-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-extrabold transition-all cursor-pointer flex items-center justify-center gap-1.5 shadow-2xs"
+                                title="Place a meal redemption order on behalf of this customer (even after 5:00 PM cutoff for tomorrow)"
+                              >
+                                <Utensils className="w-3.5 h-3.5" />
+                                <span>
+                                  {language === 'en'
+                                    ? 'Order Meal for Customer (Back Office)'
+                                    : '后台代客点餐 (可代订明日餐点)'}
+                                </span>
+                              </button>
+
                               <div className="flex items-center gap-1.5">
                                 <button
                                   type="button"

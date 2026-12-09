@@ -52,6 +52,7 @@ import {
 import { synchronizeMalaysiaWeekdayBankHolidays } from './utils/malaysiaHolidays';
 import { normalizeMalaysianPhone } from './utils/malaysiaPhone';
 import { generateUniqueOrderNumber } from './utils/whatsapp';
+import { isCustomerDateClosedBy5PMCutoff, isWeekendDateStr } from './components/RedemptionCalendarPicker';
 import {
   pushSyncStore,
   fetchSyncStore,
@@ -1421,26 +1422,35 @@ export default function App() {
     setCurrentMember(null);
   };
 
-  // Member Meal Redemption Handler
-  const handleRedeemMeal = (redemptionData: Omit<MealRedemption, 'id' | 'createdAt' | 'status'>): boolean => {
+  // Member Meal Redemption Handler (supports Back Office Admin Override past 5:00 PM cutoff)
+  const handleRedeemMeal = (
+    redemptionData: Omit<MealRedemption, 'id' | 'createdAt' | 'status'>,
+    isAdminOverride = false
+  ): boolean => {
     const qty = redemptionData.quantity || 1;
+    if (isWeekendDateStr(redemptionData.deliveryDate)) {
+      return false;
+    }
+    if (!isAdminOverride && isCustomerDateClosedBy5PMCutoff(redemptionData.deliveryDate).isClosed) {
+      return false;
+    }
+
     const activeMember =
       members.find((m) =>
         doesMemberMatchLoginInput(
           m,
           redemptionData.memberPhone ||
             redemptionData.memberId ||
-            currentMember?.phone ||
-            currentMember?.id ||
+            (!isAdminOverride ? currentMember?.phone || currentMember?.id : '') ||
             ''
         )
-      ) || currentMember;
+      ) || (!isAdminOverride ? currentMember : null);
 
     if (!activeMember || !activeMember.activePackage || activeMember.activePackage.remainingMeals < qty) {
       return false;
     }
 
-    // Restriction: Member is only allowed to redeem up to double the package meal quota per day
+    // Restriction: Member is only allowed to redeem up to double the package meal quota per day (unless Back Office admin override)
     const maxDailyAllowed = getMaxRedeemableMealsPerDay(
       activeMember.activePackage.planId,
       activeMember.activePackage.planName,
@@ -1458,15 +1468,15 @@ export default function App() {
       })
       .reduce((sum, r) => sum + (r.quantity || 1), 0);
 
-    if (existingDateMeals + qty > maxDailyAllowed) {
+    if (!isAdminOverride && existingDateMeals + qty > maxDailyAllowed) {
       return false;
     }
 
     const suspendedDates = siteSettings.disabledDeliveryDates || [];
 
-    // Check if package is expired / burned
+    // Check if package is expired / burned (unless admin override or special case)
     const expiryInfo = getEffectivePackageExpiry(activeMember.activePackage, suspendedDates);
-    if (expiryInfo.isActivated && expiryInfo.isExpired) {
+    if (!isAdminOverride && expiryInfo.isActivated && expiryInfo.isExpired && !activeMember.activePackage.specialCaseExtension) {
       return false;
     }
 
@@ -1489,7 +1499,8 @@ export default function App() {
       memberName: activeMember.name || redemptionData.memberName,
       memberPhone: activeMember.phone || redemptionData.memberPhone,
       orderType: redemptionData.orderType || 'Meal Plan Redemption',
-      status: 'Pending',
+      status: isAdminOverride ? 'Confirmed' : 'Pending',
+      adminConfirmed: isAdminOverride ? true : redemptionData.adminConfirmed,
       createdAt: nowIso,
       recipeStandard: redemptionData.recipeStandard || 'Standard Chef Recipe',
     };
@@ -1509,6 +1520,8 @@ export default function App() {
           type: 'redeem',
           amount: -qty,
           note: `Redeemed ${qty}x ${redemptionData.mealName} for ${redemptionData.deliveryDate} [#${orderNo}]${
+            isAdminOverride ? ' (Ordered by Back Office)' : ''
+          }${
             isFirstOrder
               ? ` (First meal order · Package validity activated until ${activatedPkg.expiryDate})`
               : ''
@@ -1533,12 +1546,19 @@ export default function App() {
       ...redemptions.filter((r) => r.id !== newRedemption.id),
     ];
 
-    setCurrentMember(updatedMember);
+    if (
+      !isAdminOverride ||
+      (currentMember && doesMemberMatchLoginInput(currentMember, updatedMember.phone || updatedMember.id))
+    ) {
+      setCurrentMember(updatedMember);
+      try {
+        localStorage.setItem('chillhealthy_current_member', JSON.stringify(updatedMember));
+      } catch {}
+    }
     setMembers(nextMembers);
     setRedemptions(nextRedemptions);
 
     try {
-      localStorage.setItem('chillhealthy_current_member', JSON.stringify(updatedMember));
       localStorage.setItem('chillhealthy_members', JSON.stringify(nextMembers));
       localStorage.setItem('chillhealthy_redemptions', JSON.stringify(nextRedemptions));
     } catch {}
@@ -1584,7 +1604,7 @@ export default function App() {
     const totalDeduct = redemptionsList.reduce((sum, r) => sum + (r.quantity || 1), 0);
     if (activeMember.activePackage.remainingMeals < totalDeduct) return false;
 
-    // Enforce max daily quota for each date in batch
+    // Enforce max daily quota and 5:00 PM cutoff for each date in batch
     const maxDailyAllowed = getMaxRedeemableMealsPerDay(
       activeMember.activePackage.planId,
       activeMember.activePackage.planName,
@@ -1592,6 +1612,9 @@ export default function App() {
     );
     const activeMemberPhoneNorm = normalizeMalaysianPhone(activeMember.phone || activeMember.id || '');
     for (const item of redemptionsList) {
+      if (isWeekendDateStr(item.deliveryDate) || isCustomerDateClosedBy5PMCutoff(item.deliveryDate).isClosed) {
+        return false;
+      }
       const existingDateMeals = redemptions
         .filter((r) => {
           if (r.orderType === 'Package Subscription' || r.status === 'Cancelled') return false;
@@ -3029,6 +3052,7 @@ export default function App() {
           onDeleteMemberAccount={handleDeleteMemberAccount}
           onSaveOfficialReceipt={handleSaveOfficialReceipt}
           onSynchronizeData={handleSynchronizeData}
+          onAdminRedeemMeal={(data) => handleRedeemMeal(data, true)}
           refundRecords={refundRecords}
           initialTab={backOfficeTab}
         />

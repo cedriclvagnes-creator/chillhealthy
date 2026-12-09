@@ -27,6 +27,8 @@ import {
   RedemptionCalendarPicker,
   isWeekendDateStr,
   getNextValidWorkdayStr,
+  isCustomerDateClosedBy5PMCutoff,
+  getMalaysiaTimeCutoffInfo,
 } from './RedemptionCalendarPicker';
 import {
   getMemberReferralCode,
@@ -208,16 +210,18 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   };
 
   const [deliveryDate, setDeliveryDate] = useState(() =>
-    getNextValidWorkdayStr(1, siteSettings.disabledDeliveryDates || [])
+    getNextValidWorkdayStr(1, siteSettings.disabledDeliveryDates || [], true)
   );
 
   useEffect(() => {
+    const cutoffCheck = isCustomerDateClosedBy5PMCutoff(deliveryDate);
     if (
       !deliveryDate ||
       isWeekendDateStr(deliveryDate) ||
-      siteSettings.disabledDeliveryDates?.includes(deliveryDate)
+      siteSettings.disabledDeliveryDates?.includes(deliveryDate) ||
+      cutoffCheck.isClosed
     ) {
-      setDeliveryDate(getNextValidWorkdayStr(1, siteSettings.disabledDeliveryDates || []));
+      setDeliveryDate(getNextValidWorkdayStr(1, siteSettings.disabledDeliveryDates || [], true));
     }
   }, [deliveryDate, siteSettings.disabledDeliveryDates]);
 
@@ -1134,15 +1138,24 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 <RedemptionCalendarPicker
                   value={deliveryDate}
                   onChange={(dStr) => {
-                    if (!isWeekendDateStr(dStr) && !siteSettings.disabledDeliveryDates?.includes(dStr)) {
+                    if (
+                      !isWeekendDateStr(dStr) &&
+                      !siteSettings.disabledDeliveryDates?.includes(dStr) &&
+                      !isCustomerDateClosedBy5PMCutoff(dStr).isClosed
+                    ) {
                       setDeliveryDate(dStr);
                     }
                   }}
                   language={language}
-                  minDate={getNextValidWorkdayStr(1, siteSettings.disabledDeliveryDates || [])}
+                  minDate={getNextValidWorkdayStr(1, siteSettings.disabledDeliveryDates || [], true)}
                   disabledDates={siteSettings.disabledDeliveryDates || []}
                   defaultExpanded={false}
                   compact={true}
+                  enforce5pmCutoff={true}
+                  whatsappHelpUrl={buildWhatsAppUrl(
+                    siteSettings.whatsappNumber,
+                    `Hi CHILL Healthy, it is past 5:00 PM today and tomorrow's self-service delivery date (${getMalaysiaTimeCutoffInfo().tomorrowStr}) is closed. Please help me place an order for tomorrow via Back Office.`
+                  )}
                 />
               </div>
 

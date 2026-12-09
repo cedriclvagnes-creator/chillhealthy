@@ -90,6 +90,8 @@ import {
   parseLocalYMD,
   isWeekendDateStr,
   getNextValidWorkdayStr,
+  getMalaysiaTimeCutoffInfo,
+  isCustomerDateClosedBy5PMCutoff,
 } from './RedemptionCalendarPicker';
 
 interface MemberPortalModalProps {
@@ -120,17 +122,19 @@ interface MemberPortalModalProps {
   onSelectMeal?: (meal: MealItem) => void;
 }
 
-// Utility: get next workday (Mon-Fri, excluding Saturday, Sunday, and disabled dates) string YYYY-MM-DD in local time
+// Utility: get next workday (Mon-Fri, excluding Saturday, Sunday, disabled dates, and tomorrow if past 5:00 PM today)
 function getNextWorkday(offsetDays = 1, disabledDates: string[] = []): string {
-  return getNextValidWorkdayStr(offsetDays, disabledDates);
+  return getNextValidWorkdayStr(offsetDays, disabledDates, true);
 }
 
-// Utility: get upcoming N workdays (Mon-Fri only, strictly excluding Saturday, Sunday, and disabled dates)
+// Utility: get upcoming N workdays (Mon-Fri only, strictly excluding Saturday, Sunday, disabled dates, and tomorrow if past 5:00 PM today)
 function getUpcomingWorkdays(count = 5, disabledDates: string[] = []): string[] {
   const days: string[] = [];
-  const current = new Date();
-  current.setHours(12, 0, 0, 0);
-  current.setDate(current.getDate() + 1);
+  const cutoff = getMalaysiaTimeCutoffInfo();
+  const current = parseLocalYMD(cutoff.todayStr);
+  // After 5:00 PM today, tomorrow is CLOSED for customers; start from after tomorrow (+2 calendar days)
+  const startOffset = cutoff.isAfter5PM ? 2 : 1;
+  current.setDate(current.getDate() + startOffset);
 
   let guard = 0;
   while (days.length < count && guard < 90) {
@@ -298,6 +302,15 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
     return inStock.length > 0 ? inStock : menuItems;
   }, [menuItems, siteSettings.outOfStockDishes]);
 
+  // Daily 5:00 PM Malaysia Cutoff tracker
+  const [cutoffInfo, setCutoffInfo] = useState(() => getMalaysiaTimeCutoffInfo());
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setCutoffInfo(getMalaysiaTimeCutoffInfo());
+    }, 30000);
+    return () => clearInterval(interval);
+  }, []);
+
   // Daily Meal Form state
   const [selectedDate, setSelectedDate] = useState(() =>
     getNextWorkday(1, siteSettings.disabledDeliveryDates || [])
@@ -310,16 +323,18 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
   const [dietaryNotes, setDietaryNotes] = useState('');
   const [redemptionSuccessMsg, setRedemptionSuccessMsg] = useState('');
 
-  // Auto-correct selectedDate if it ever lands on a Saturday, Sunday, or disabled delivery date
+  // Auto-correct selectedDate if it ever lands on a Saturday, Sunday, disabled delivery date, or a date closed by the 5:00 PM daily cutoff
   useEffect(() => {
+    const cutoffCheck = isCustomerDateClosedBy5PMCutoff(selectedDate);
     if (
       !selectedDate ||
       isWeekendDateStr(selectedDate) ||
-      siteSettings.disabledDeliveryDates?.includes(selectedDate)
+      siteSettings.disabledDeliveryDates?.includes(selectedDate) ||
+      cutoffCheck.isClosed
     ) {
       setSelectedDate(getNextWorkday(1, siteSettings.disabledDeliveryDates || []));
     }
-  }, [selectedDate, siteSettings.disabledDeliveryDates]);
+  }, [selectedDate, siteSettings.disabledDeliveryDates, cutoffInfo.isAfter5PM, cutoffInfo.todayStr]);
 
   // Keep selectedMealId pointing to an in-stock dish if the currently selected dish becomes Out of Stock
   useEffect(() => {
@@ -376,10 +391,10 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
   // History sub-tab: 'deliveries' (meal deliveries) or 'refunds' (quota refund & balance records) or 'receipts' (official receipts)
   const [historySubTab, setHistorySubTab] = useState<'deliveries' | 'refunds' | 'receipts'>('deliveries');
 
-  // Advance Multi-Day Planner state (strictly Mon-Fri, Saturday & Sunday OFF)
+  // Advance Multi-Day Planner state (strictly Mon-Fri, Saturday & Sunday OFF, and tomorrow OFF after 5:00 PM)
   const upcomingWorkdays = useMemo(
     () => getUpcomingWorkdays(5, siteSettings.disabledDeliveryDates || []),
-    [siteSettings.disabledDeliveryDates]
+    [siteSettings.disabledDeliveryDates, cutoffInfo.isAfter5PM, cutoffInfo.todayStr]
   );
   const [batchSchedule, setBatchSchedule] = useState<{ [date: string]: string }>({});
 
@@ -953,9 +968,19 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
     );
   };
 
+  const tomorrowHelpWhatsAppUrl = useMemo(() => {
+    const memberInfo = currentMember ? `${currentMember.name} (${currentMember.phone})` : 'Member';
+    const selectedDish = menuItems.find((m) => m.id === selectedMealId);
+    const dishText = selectedDish ? ` — Dish: ${selectedDish.name} (${selectedDish.nameZh})` : '';
+    return buildWhatsAppUrl(
+      siteSettings.whatsappNumber,
+      `Hi CHILL Healthy, it is past the 5:00 PM daily cutoff today and tomorrow's self-service redemption (${cutoffInfo.tomorrowStr}) is closed. Please help me place a meal order for tomorrow (${cutoffInfo.tomorrowStr}) from Back Office for ${memberInfo}${dishText}. Thank you!`
+    );
+  }, [siteSettings.whatsappNumber, currentMember, cutoffInfo.tomorrowStr, menuItems, selectedMealId]);
+
   const handleDateChange = (dateVal: string) => {
     if (!dateVal) return;
-    const dateObj = new Date(dateVal + 'T00:00:00');
+    const dateObj = parseLocalYMD(dateVal);
     const dayOfWeek = dateObj.getDay();
 
     if (dayOfWeek === 0 || dayOfWeek === 6) {
@@ -964,7 +989,22 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
           ? '⚠️ Notice: Deliveries are only available from Monday to Friday (weekdays only). Please choose a Monday–Friday date.'
           : '⚠️ 提示：健康餐仅在周一至周五工作日配送（周末不送餐）。请选择周一至周五。'
       );
-      setSelectedDate(getNextWorkday(1));
+      setSelectedDate(getNextWorkday(1, siteSettings.disabledDeliveryDates || []));
+      return;
+    }
+
+    const cutoffCheck = isCustomerDateClosedBy5PMCutoff(dateVal);
+    if (cutoffCheck.isClosed) {
+      alert(
+        language === 'en'
+          ? cutoffCheck.isTomorrowClosedAfter5PM
+            ? `🔒 5:00 PM Daily Cutoff Passed: Meal redemption for tomorrow (${cutoffCheck.tomorrowStr}) is closed after 5:00 PM today. You can only order for dates after tomorrow, or WhatsApp us for help and our Back Office will place tomorrow's meal order for you.`
+            : '⚠️ Notice: Same-day or past dates are closed for self-service redemption. Please select an upcoming open workday.'
+          : cutoffCheck.isTomorrowClosedAfter5PM
+          ? `🔒 已过今日下午 5:00 截单时间：明日 (${cutoffCheck.tomorrowStr}) 自助订餐已关闭，您仅可选择后天及之后的日期。如需预订明日餐点，请通过 WhatsApp 联系客服，我们将由后台为您代订！`
+          : '⚠️ 提示：当天或已过期的日期已关闭自助订餐，请选择开放的工作日。'
+      );
+      setSelectedDate(getNextWorkday(1, siteSettings.disabledDeliveryDates || []));
       return;
     }
 
@@ -980,7 +1020,7 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
             ? `🇲🇾 提示：${dateVal} 为马来西亚银行法定公假（${holName}）。后厨暂停配送，您的会员套餐有效期已自动顺延 +1 天。请选择其他工作日。`
             : `⚠️ 提示：${dateVal} 已被后厨管理关闭（节假日或休厨日）。请选择其他送餐日期。`
       );
-      setSelectedDate(getNextWorkday(1));
+      setSelectedDate(getNextWorkday(1, siteSettings.disabledDeliveryDates || []));
       return;
     }
 
@@ -991,7 +1031,7 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
           ? `⚠️ Package Validity Restriction: Your package validity ended on ${effectiveExpiryDate}. You are not allowed to select dates after your package validity end date. Please contact admin for special case adjustment or renew your package.`
           : `⚠️ 配套有效期限制：您的配套有效期截至 ${effectiveExpiryDate} 为止，无法选择到期之后的日期。特殊情况请联系管理员在后台特批调整，或续订新配套。`
       );
-      setSelectedDate(getNextWorkday(1));
+      setSelectedDate(getNextWorkday(1, siteSettings.disabledDeliveryDates || []));
       return;
     }
 
@@ -1001,7 +1041,7 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
   // Helper: Format human-friendly display date
   const formatDisplayDate = (dStr: string) => {
     try {
-      const dObj = new Date(dStr + 'T00:00:00');
+      const dObj = parseLocalYMD(dStr);
       return dObj.toLocaleDateString(language === 'en' ? 'en-US' : 'zh-CN', {
         weekday: 'long',
         year: 'numeric',
@@ -1018,7 +1058,7 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
     e.preventDefault();
     if (!currentMember) return;
 
-    const dateObj = new Date(selectedDate + 'T00:00:00');
+    const dateObj = parseLocalYMD(selectedDate);
     const dayOfWeek = dateObj.getDay();
     if (dayOfWeek === 0 || dayOfWeek === 6) {
       alert(
@@ -1026,6 +1066,17 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
           ? '⚠️ Notice: Deliveries are only available from Monday to Friday. Please choose a weekday.'
           : '⚠️ 提示：会员订餐仅限周一至周五工作日，周末不提供送餐服务。'
       );
+      return;
+    }
+
+    const cutoffCheck = isCustomerDateClosedBy5PMCutoff(selectedDate);
+    if (cutoffCheck.isClosed) {
+      alert(
+        language === 'en'
+          ? `🔒 5:00 PM Daily Cutoff Passed: Self-service meal redemption for tomorrow (${cutoffCheck.tomorrowStr}) is closed after 5:00 PM today. Please select a date after tomorrow, or WhatsApp us so our Back Office team can place the order for you.`
+          : `🔒 已过今日下午 5:00 截单时间：明日 (${cutoffCheck.tomorrowStr}) 的自助订餐已关闭，仅允许预订后天及之后的日期。如需预订明日餐点，请点击 WhatsApp 联系我们由后台为您代订！`
+      );
+      setSelectedDate(getNextWorkday(1, siteSettings.disabledDeliveryDates || []));
       return;
     }
 
@@ -2970,18 +3021,43 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
                               bookedQtyByDate={bookedQtyByDate}
                               maxDailyQuota={maxDailyQuota}
                               defaultExpanded={true}
+                              enforce5pmCutoff={true}
+                              whatsappHelpUrl={tomorrowHelpWhatsAppUrl}
                             />
+
+                            {/* Daily 5:00 PM Cutoff Policy & WhatsApp Help Concierge Card */}
+                            <div className="mt-2.5 p-2.5 rounded-xl bg-stone-50 border border-stone-200 text-[11px] text-stone-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                              <div>
+                                <span className="font-extrabold text-stone-900 block">
+                                  ⏰ {language === 'en' ? 'Daily 5:00 PM Order Cutoff Rule' : '每日下午 5:00 隔天订餐截单规则'}
+                                </span>
+                                <span className="text-stone-600">
+                                  {language === 'en'
+                                    ? 'Next-day meal redemption closes at 5:00 PM today. After 5:00 PM, self-service ordering is only available for after tomorrow — please WhatsApp us if you need our Back Office to order tomorrow’s meal for you.'
+                                    : '隔天（明日）餐点兑换于每日下午 5:00 截止。下午 5:00 后仅可自助预订后天及之后的餐点；如需预订明日餐点，请点击右侧 WhatsApp 联系客服由后台为您代订。'}
+                                </span>
+                              </div>
+                              <a
+                                href={tomorrowHelpWhatsAppUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] shrink-0 shadow-2xs cursor-pointer"
+                              >
+                                <MessageCircle className="w-3.5 h-3.5" />
+                                <span>{language === 'en' ? 'WhatsApp Us to Order' : 'WhatsApp 客服代订'}</span>
+                              </a>
+                            </div>
 
                             {/* Quick Workday Selector Buttons (Mon-Fri only) */}
                             <div className="mt-2.5 space-y-1">
                               <span className="text-[10px] text-stone-500 block font-medium">
                                 {language === 'en'
-                                  ? 'Quick select upcoming Mon–Fri workdays (Sat & Sun turned OFF):'
-                                  : '快捷选择即将到来的周一至周五工作日（周六与周日已关闭）：'}
+                                  ? 'Quick select upcoming open Mon–Fri workdays:'
+                                  : '快捷选择即将开放的周一至周五工作日：'}
                               </span>
                               <div className="flex flex-wrap gap-1.5">
                                 {visibleWorkdays
-                                  .filter((wDate) => !isWeekendDateStr(wDate))
+                                  .filter((wDate) => !isWeekendDateStr(wDate) && !isCustomerDateClosedBy5PMCutoff(wDate).isClosed)
                                   .map((wDate) => {
                                     const isSelected = selectedDate === wDate;
                                     const isOff = siteSettings.disabledDeliveryDates?.includes(wDate);
@@ -3639,6 +3715,9 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
                           <span className="px-2 py-0.5 rounded-full bg-red-100 text-red-700 border border-red-200 text-[10px] font-extrabold">
                             {language === 'en' ? 'Sat & Sun OFF' : '周六/周日关闭停送'}
                           </span>
+                          <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-200 text-[10px] font-extrabold">
+                            {language === 'en' ? '5:00 PM Daily Cutoff' : '每日下午5点截单'}
+                          </span>
                         </div>
                         <p className="text-xs text-emerald-800 mt-0.5">
                           {language === 'en'
@@ -3656,6 +3735,36 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
                         <span>{language === 'en' ? 'Auto-Balance Menu' : '一键营养均衡搭配'}</span>
                       </button>
                     </div>
+
+                    {/* 5:00 PM Cutoff Notice in Advance Planner */}
+                    {cutoffInfo.isAfter5PM && (
+                      <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-300 text-rose-950 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="flex items-start gap-2">
+                          <Clock className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
+                          <div>
+                            <span className="font-extrabold block">
+                              {language === 'en'
+                                ? `🔒 Past 5:00 PM Cutoff Today: Tomorrow (${cutoffInfo.tomorrowStr}) is Closed for Self-Service`
+                                : `🔒 已过今日下午 5:00 截单：明日 (${cutoffInfo.tomorrowStr}) 自助排餐已关闭`}
+                            </span>
+                            <span className="text-rose-900 text-[11px]">
+                              {language === 'en'
+                                ? 'Planner dates below start from after tomorrow. If you need a meal ordered for tomorrow, please WhatsApp us and our Back Office will place the order for you!'
+                                : '下方排餐日期已自动从后天起算。若您需要预订明日餐点，请点击右侧 WhatsApp 联系客服由后台为您代订！'}
+                            </span>
+                          </div>
+                        </div>
+                        <a
+                          href={tomorrowHelpWhatsAppUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs shrink-0 shadow-xs cursor-pointer"
+                        >
+                          <MessageCircle className="w-3.5 h-3.5" />
+                          <span>{language === 'en' ? 'WhatsApp Us for Help' : 'WhatsApp 客服后台代订'}</span>
+                        </a>
+                      </div>
+                    )}
 
                     {/* Workdays Grid (Filtered to dates strictly within validity and Mon-Fri only) */}
                     {visibleWorkdays.filter((d) => !isWeekendDateStr(d)).length === 0 ? (

@@ -1,5 +1,5 @@
-import React, { useState, useMemo } from 'react';
-import { Calendar, ChevronLeft, ChevronRight, Lock, Check, CalendarOff } from 'lucide-react';
+import React, { useState, useMemo, useEffect } from 'react';
+import { Calendar, ChevronLeft, ChevronRight, Lock, Check, CalendarOff, Clock, MessageCircle } from 'lucide-react';
 import { Language } from '../types';
 import { getMalaysiaHolidayInfo } from '../utils/malaysiaHolidays';
 
@@ -27,20 +27,158 @@ export function isWeekendDateStr(dateStr: string): boolean {
   return day === 0 || day === 6;
 }
 
-export function getNextValidWorkdayStr(offsetDays = 1, disabledDates: string[] = []): string {
-  const d = new Date();
-  d.setHours(12, 0, 0, 0);
-  d.setDate(d.getDate() + offsetDays);
+/**
+ * Returns the current date & time in Malaysia Time (Asia/Kuala_Lumpur, UTC+8),
+ * along with today's date string, tomorrow's date string, and whether it is at or after 5:00 PM (17:00).
+ */
+export function getMalaysiaTimeCutoffInfo(): {
+  todayStr: string;
+  tomorrowStr: string;
+  dayAfterTomorrowStr: string;
+  hour: number;
+  minute: number;
+  isAfter5PM: boolean;
+  formattedTime: string;
+} {
+  const now = new Date();
+  let year = now.getFullYear();
+  let month = now.getMonth() + 1;
+  let day = now.getDate();
+  let hour = now.getHours();
+  let minute = now.getMinutes();
+
+  try {
+    const formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Kuala_Lumpur',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+    const parts = formatter.formatToParts(now);
+    const partMap: Record<string, string> = {};
+    for (const p of parts) {
+      partMap[p.type] = p.value;
+    }
+    if (partMap.year) year = parseInt(partMap.year, 10);
+    if (partMap.month) month = parseInt(partMap.month, 10);
+    if (partMap.day) day = parseInt(partMap.day, 10);
+    if (partMap.hour) {
+      const h = parseInt(partMap.hour, 10);
+      hour = h === 24 ? 0 : h;
+    }
+    if (partMap.minute) minute = parseInt(partMap.minute, 10);
+  } catch {
+    // Fallback to device local time if Intl timeZone is unavailable
+  }
+
+  const todayDate = new Date(year, month - 1, day, 12, 0, 0);
+  const tomorrowDate = new Date(year, month - 1, day + 1, 12, 0, 0);
+  const dayAfterTomorrowDate = new Date(year, month - 1, day + 2, 12, 0, 0);
+
+  const todayStr = formatLocalYMD(todayDate);
+  const tomorrowStr = formatLocalYMD(tomorrowDate);
+  const dayAfterTomorrowStr = formatLocalYMD(dayAfterTomorrowDate);
+  const isAfter5PM = hour >= 17;
+
+  const ampm = hour >= 12 ? 'PM' : 'AM';
+  const displayHour = hour % 12 === 0 ? 12 : hour % 12;
+  const formattedTime = `${displayHour}:${String(minute).padStart(2, '0')} ${ampm}`;
+
+  return {
+    todayStr,
+    tomorrowStr,
+    dayAfterTomorrowStr,
+    hour,
+    minute,
+    isAfter5PM,
+    formattedTime,
+  };
+}
+
+/**
+ * Checks if a given YYYY-MM-DD date string is blocked for customer self-service ordering
+ * due to the daily 5:00 PM cutoff rule.
+ * - Same day or past (`dateStr <= todayStr`) is always closed for customer self-service.
+ * - After 5:00 PM today (`isAfter5PM`), tomorrow (`dateStr <= tomorrowStr`) is ALSO closed for customers!
+ */
+export function isCustomerDateClosedBy5PMCutoff(dateStr: string): {
+  isClosed: boolean;
+  isTomorrowClosedAfter5PM: boolean;
+  todayStr: string;
+  tomorrowStr: string;
+  isAfter5PM: boolean;
+} {
+  const info = getMalaysiaTimeCutoffInfo();
+  if (!dateStr) {
+    return {
+      isClosed: true,
+      isTomorrowClosedAfter5PM: false,
+      todayStr: info.todayStr,
+      tomorrowStr: info.tomorrowStr,
+      isAfter5PM: info.isAfter5PM,
+    };
+  }
+  if (dateStr <= info.todayStr) {
+    return {
+      isClosed: true,
+      isTomorrowClosedAfter5PM: false,
+      todayStr: info.todayStr,
+      tomorrowStr: info.tomorrowStr,
+      isAfter5PM: info.isAfter5PM,
+    };
+  }
+  if (info.isAfter5PM && dateStr <= info.tomorrowStr) {
+    return {
+      isClosed: true,
+      isTomorrowClosedAfter5PM: true,
+      todayStr: info.todayStr,
+      tomorrowStr: info.tomorrowStr,
+      isAfter5PM: info.isAfter5PM,
+    };
+  }
+  return {
+    isClosed: false,
+    isTomorrowClosedAfter5PM: false,
+    todayStr: info.todayStr,
+    tomorrowStr: info.tomorrowStr,
+    isAfter5PM: info.isAfter5PM,
+  };
+}
+
+/**
+ * Returns the next valid Mon-Fri workday string (YYYY-MM-DD).
+ * When `enforce5pmCutoff` is true (default for customers):
+ * - Before 5:00 PM today: starts from tomorrow (offset >= 1).
+ * - At or after 5:00 PM today: tomorrow is closed, so starts from the day after tomorrow (offset >= 2).
+ * When `enforce5pmCutoff` is false (for Back Office admin override):
+ * - Uses the exact requested `offsetDays` (e.g., 1 for tomorrow, 0 for today) even after 5:00 PM.
+ */
+export function getNextValidWorkdayStr(
+  offsetDays = 1,
+  disabledDates: string[] = [],
+  enforce5pmCutoff = true
+): string {
+  const info = getMalaysiaTimeCutoffInfo();
+  const baseDate = parseLocalYMD(info.todayStr);
+
+  const effectiveOffset = enforce5pmCutoff
+    ? Math.max(offsetDays, info.isAfter5PM ? 2 : 1)
+    : offsetDays;
+
+  baseDate.setDate(baseDate.getDate() + effectiveOffset);
 
   for (let i = 0; i < 60; i++) {
-    const day = d.getDay();
-    const ymd = formatLocalYMD(d);
+    const day = baseDate.getDay();
+    const ymd = formatLocalYMD(baseDate);
     if (day !== 0 && day !== 6 && !disabledDates.includes(ymd)) {
       return ymd;
     }
-    d.setDate(d.getDate() + 1);
+    baseDate.setDate(baseDate.getDate() + 1);
   }
-  return formatLocalYMD(d);
+  return formatLocalYMD(baseDate);
 }
 
 interface RedemptionCalendarPickerProps {
@@ -55,6 +193,13 @@ interface RedemptionCalendarPickerProps {
   defaultExpanded?: boolean;
   compact?: boolean;
   darkTheme?: boolean;
+  /**
+   * When true (default for customer calendars), tomorrow is locked after 5:00 PM today
+   * and shows a "5PM Closed" badge + WhatsApp help button.
+   * When false (Back Office admin override), tomorrow remains open after 5:00 PM.
+   */
+  enforce5pmCutoff?: boolean;
+  whatsappHelpUrl?: string;
 }
 
 export const RedemptionCalendarPicker: React.FC<RedemptionCalendarPickerProps> = ({
@@ -69,8 +214,19 @@ export const RedemptionCalendarPicker: React.FC<RedemptionCalendarPickerProps> =
   defaultExpanded = true,
   compact = false,
   darkTheme = false,
+  enforce5pmCutoff = true,
+  whatsappHelpUrl,
 }) => {
   const [isExpanded, setIsExpanded] = useState(defaultExpanded);
+  const [cutoffInfo, setCutoffInfo] = useState(() => getMalaysiaTimeCutoffInfo());
+
+  // Re-check Malaysia 5:00 PM cutoff every 30 seconds in case the user keeps the calendar open across 5:00 PM
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setCutoffInfo(getMalaysiaTimeCutoffInfo());
+    }, 30000);
+    return () => clearInterval(interval);
+  }, []);
 
   const selectedDateObj = useMemo(() => parseLocalYMD(value), [value]);
   const [viewYear, setViewYear] = useState(() => selectedDateObj.getFullYear());
@@ -103,56 +259,54 @@ export const RedemptionCalendarPicker: React.FC<RedemptionCalendarPickerProps> =
     const firstWeekdayMonFirst = (firstDayOfMonth.getDay() + 6) % 7;
     const totalDaysInMonth = lastDayOfMonth.getDate();
 
-    const cells: Array<{
-      dateStr: string;
-      dayNum: number;
-      inCurrentMonth: boolean;
-      dayOfWeek: number; // 0=Sun, 6=Sat
-      isWeekend: boolean;
-      isAdminOff: boolean;
-      isBeforeMin: boolean;
-      isAfterMax: boolean;
-      holidayName?: string;
-    }> = [];
+    const effectiveMinDate =
+      enforce5pmCutoff
+        ? cutoffInfo.isAfter5PM
+          ? minDate && minDate > cutoffInfo.dayAfterTomorrowStr
+            ? minDate
+            : cutoffInfo.dayAfterTomorrowStr
+          : minDate && minDate > cutoffInfo.tomorrowStr
+          ? minDate
+          : cutoffInfo.tomorrowStr
+        : minDate;
 
-    // Leading days from previous month
-    for (let i = firstWeekdayMonFirst - 1; i >= 0; i--) {
-      const d = new Date(viewYear, viewMonth, -i, 12, 0, 0);
+    const buildCell = (d: Date, inCurrentMonth: boolean) => {
       const dateStr = formatLocalYMD(d);
       const dayOfWeek = d.getDay();
       const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
       const hol = getMalaysiaHolidayInfo(dateStr);
-      cells.push({
+      const isTomorrowClosedBy5PM =
+        enforce5pmCutoff &&
+        cutoffInfo.isAfter5PM &&
+        dateStr === cutoffInfo.tomorrowStr &&
+        !isWeekend;
+
+      return {
         dateStr,
         dayNum: d.getDate(),
-        inCurrentMonth: false,
+        inCurrentMonth,
         dayOfWeek,
         isWeekend,
         isAdminOff: disabledDates.includes(dateStr),
-        isBeforeMin: Boolean(minDate && dateStr < minDate),
+        isTomorrowClosedBy5PM,
+        isBeforeMin: Boolean(effectiveMinDate && dateStr < effectiveMinDate),
         isAfterMax: Boolean(maxDate && dateStr > maxDate),
         holidayName: hol ? (language === 'en' ? hol.nameEn : hol.nameZh) : undefined,
-      });
+      };
+    };
+
+    const cells: Array<ReturnType<typeof buildCell>> = [];
+
+    // Leading days from previous month
+    for (let i = firstWeekdayMonFirst - 1; i >= 0; i--) {
+      const d = new Date(viewYear, viewMonth, -i, 12, 0, 0);
+      cells.push(buildCell(d, false));
     }
 
     // Current month days
     for (let dayNum = 1; dayNum <= totalDaysInMonth; dayNum++) {
       const d = new Date(viewYear, viewMonth, dayNum, 12, 0, 0);
-      const dateStr = formatLocalYMD(d);
-      const dayOfWeek = d.getDay();
-      const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
-      const hol = getMalaysiaHolidayInfo(dateStr);
-      cells.push({
-        dateStr,
-        dayNum,
-        inCurrentMonth: true,
-        dayOfWeek,
-        isWeekend,
-        isAdminOff: disabledDates.includes(dateStr),
-        isBeforeMin: Boolean(minDate && dateStr < minDate),
-        isAfterMax: Boolean(maxDate && dateStr > maxDate),
-        holidayName: hol ? (language === 'en' ? hol.nameEn : hol.nameZh) : undefined,
-      });
+      cells.push(buildCell(d, true));
     }
 
     // Trailing days to complete the week row
@@ -161,26 +315,12 @@ export const RedemptionCalendarPicker: React.FC<RedemptionCalendarPickerProps> =
       const needed = 7 - remainder;
       for (let i = 1; i <= needed; i++) {
         const d = new Date(viewYear, viewMonth + 1, i, 12, 0, 0);
-        const dateStr = formatLocalYMD(d);
-        const dayOfWeek = d.getDay();
-        const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
-        const hol = getMalaysiaHolidayInfo(dateStr);
-        cells.push({
-          dateStr,
-          dayNum: d.getDate(),
-          inCurrentMonth: false,
-          dayOfWeek,
-          isWeekend,
-          isAdminOff: disabledDates.includes(dateStr),
-          isBeforeMin: Boolean(minDate && dateStr < minDate),
-          isAfterMax: Boolean(maxDate && dateStr > maxDate),
-          holidayName: hol ? (language === 'en' ? hol.nameEn : hol.nameZh) : undefined,
-        });
+        cells.push(buildCell(d, false));
       }
     }
 
     return cells;
-  }, [viewYear, viewMonth, disabledDates, minDate, maxDate, language]);
+  }, [viewYear, viewMonth, disabledDates, minDate, maxDate, language, enforce5pmCutoff, cutoffInfo]);
 
   const monthTitle = useMemo(() => {
     const d = new Date(viewYear, viewMonth, 1, 12, 0, 0);
@@ -213,6 +353,8 @@ export const RedemptionCalendarPicker: React.FC<RedemptionCalendarPickerProps> =
     ],
     [language]
   );
+
+  const isTomorrowWeekday = !isWeekendDateStr(cutoffInfo.tomorrowStr);
 
   return (
     <div className="space-y-2">
@@ -247,6 +389,45 @@ export const RedemptionCalendarPicker: React.FC<RedemptionCalendarPickerProps> =
         </div>
       </button>
 
+      {/* 5:00 PM Daily Cutoff Notice for Customers */}
+      {enforce5pmCutoff && cutoffInfo.isAfter5PM && (
+        <div
+          className={`p-2.5 rounded-xl border text-[11px] leading-snug flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+            darkTheme
+              ? 'bg-rose-950/70 border-rose-700/80 text-rose-100'
+              : 'bg-rose-50 border-rose-300 text-rose-950'
+          }`}
+        >
+          <div className="flex items-start gap-2">
+            <Clock className={`w-4 h-4 shrink-0 mt-0.5 ${darkTheme ? 'text-rose-400' : 'text-rose-700'}`} />
+            <div>
+              <span className="font-extrabold block">
+                {language === 'en'
+                  ? `🔒 Past 5:00 PM Cutoff Today (${cutoffInfo.formattedTime}): Tomorrow (${cutoffInfo.tomorrowStr}) is Closed`
+                  : `🔒 今日已过下午 5:00 截单 (${cutoffInfo.formattedTime})：明日 (${cutoffInfo.tomorrowStr}) 自助订餐已关闭`}
+              </span>
+              <span className={darkTheme ? 'text-rose-200/90' : 'text-rose-900'}>
+                {language === 'en'
+                  ? 'Self-service redemption after 5:00 PM is only open for dates after tomorrow. To order for tomorrow, please WhatsApp us and our Back Office will place the order for you.'
+                  : '下午 5:00 后仅开放后天及之后的工作日自助订餐。若需预订明日餐点，请点击右侧 WhatsApp 联系客服由后台为您代订。'}
+              </span>
+            </div>
+          </div>
+
+          {whatsappHelpUrl && (
+            <a
+              href={whatsappHelpUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-[11px] shrink-0 shadow-xs cursor-pointer"
+            >
+              <MessageCircle className="w-3.5 h-3.5" />
+              <span>{language === 'en' ? 'WhatsApp Us for Help' : 'WhatsApp 客服后台代订'}</span>
+            </a>
+          )}
+        </div>
+      )}
+
       {/* Interactive Redemption Calendar Grid (Saturday & Sunday Permanently Turned OFF) */}
       {isExpanded && (
         <div
@@ -273,8 +454,8 @@ export const RedemptionCalendarPicker: React.FC<RedemptionCalendarPickerProps> =
               <div className="font-heading font-extrabold text-xs sm:text-sm">{monthTitle}</div>
               <div className="text-[10px] text-red-600 font-bold">
                 {language === 'en'
-                  ? 'Saturday & Sunday Turned OFF (Mon–Fri Delivery Only)'
-                  : '周六与周日已关闭停送（仅限周一至周五配送）'}
+                  ? 'Saturday & Sunday Turned OFF · Daily 5:00 PM Cutoff for Next Day'
+                  : '周六与周日已关闭停送 · 每日下午 5:00 截止隔天订餐'}
               </div>
             </div>
 
@@ -322,9 +503,13 @@ export const RedemptionCalendarPicker: React.FC<RedemptionCalendarPickerProps> =
               const bookedQty = bookedQtyByDate[cell.dateStr] || 0;
               const isQuotaFull = maxDailyQuota > 0 && bookedQty >= maxDailyQuota;
 
-              // Strictly disable Saturdays, Sundays, Admin/Holiday Off dates, dates before minDate, and dates after maxDate
+              // Strictly disable Saturdays, Sundays, Admin/Holiday Off dates, Tomorrow after 5PM, dates before minDate, and dates after maxDate
               const isDisabled =
-                cell.isWeekend || cell.isAdminOff || cell.isBeforeMin || cell.isAfterMax;
+                cell.isWeekend ||
+                cell.isAdminOff ||
+                cell.isTomorrowClosedBy5PM ||
+                cell.isBeforeMin ||
+                cell.isAfterMax;
 
               return (
                 <button
@@ -341,6 +526,10 @@ export const RedemptionCalendarPicker: React.FC<RedemptionCalendarPickerProps> =
                       ? language === 'en'
                         ? `${cell.dateStr}: Saturday / Sunday Closed (OFF)`
                         : `${cell.dateStr}: 周六/周日固定休息停送 (OFF)`
+                      : cell.isTomorrowClosedBy5PM
+                      ? language === 'en'
+                        ? `${cell.dateStr}: Closed after 5:00 PM today. Please WhatsApp us for help so Back Office can order for you.`
+                        : `${cell.dateStr}: 今日下午 5:00 后已截止明日自助订餐，请联系 WhatsApp 客服由后台为您代订。`
                       : cell.isAdminOff
                       ? cell.holidayName
                         ? `${cell.dateStr}: ${cell.holidayName} (Public Holiday OFF)`
@@ -360,6 +549,8 @@ export const RedemptionCalendarPicker: React.FC<RedemptionCalendarPickerProps> =
                   }${
                     cell.isWeekend
                       ? 'bg-red-50/70 border-red-200/80 text-red-400 cursor-not-allowed'
+                      : cell.isTomorrowClosedBy5PM
+                      ? 'bg-rose-100/80 border-rose-300 text-rose-700 cursor-not-allowed'
                       : cell.isAdminOff
                       ? 'bg-amber-50/80 border-amber-200 text-amber-600 cursor-not-allowed'
                       : cell.isBeforeMin || cell.isAfterMax
@@ -375,7 +566,7 @@ export const RedemptionCalendarPicker: React.FC<RedemptionCalendarPickerProps> =
                 >
                   <span
                     className={`text-xs font-extrabold leading-none ${
-                      cell.isWeekend || cell.isAdminOff ? 'line-through' : ''
+                      cell.isWeekend || cell.isAdminOff || cell.isTomorrowClosedBy5PM ? 'line-through' : ''
                     }`}
                   >
                     {cell.dayNum}
@@ -386,6 +577,11 @@ export const RedemptionCalendarPicker: React.FC<RedemptionCalendarPickerProps> =
                     <span className="mt-1 px-1 py-0.2 rounded bg-red-100 text-red-600 text-[8px] font-black uppercase leading-none flex items-center gap-0.5">
                       <CalendarOff className="w-2 h-2" />
                       <span>OFF</span>
+                    </span>
+                  ) : cell.isTomorrowClosedBy5PM ? (
+                    <span className="mt-1 px-1 py-0.2 rounded bg-rose-200 text-rose-800 text-[7px] font-black uppercase leading-none flex items-center gap-0.5">
+                      <Lock className="w-2 h-2" />
+                      <span>{language === 'en' ? '5PM OFF' : '5点截单'}</span>
                     </span>
                   ) : cell.isAdminOff ? (
                     <span className="mt-1 px-1 py-0.2 rounded bg-amber-200/80 text-amber-900 text-[8px] font-black uppercase leading-none truncate max-w-full">
@@ -433,6 +629,12 @@ export const RedemptionCalendarPicker: React.FC<RedemptionCalendarPickerProps> =
                 <span className="w-2.5 h-2.5 rounded-xs bg-red-200 border border-red-400 inline-block" />
                 {language === 'en' ? 'Sat & Sun OFF' : '周六/周日关闭 (OFF)'}
               </span>
+              {enforce5pmCutoff && cutoffInfo.isAfter5PM && isTomorrowWeekday && (
+                <span className="inline-flex items-center gap-1 font-bold text-rose-700">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-rose-200 border border-rose-400 inline-block" />
+                  {language === 'en' ? 'Tomorrow (5PM Cutoff Closed)' : '明日已过5点截单'}
+                </span>
+              )}
               <span className="inline-flex items-center gap-1 font-bold text-amber-700">
                 <span className="w-2.5 h-2.5 rounded-xs bg-amber-200 border border-amber-400 inline-block" />
                 {language === 'en' ? 'Public Holiday OFF' : '公假/休厨 (OFF)'}
