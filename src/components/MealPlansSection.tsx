@@ -28,6 +28,11 @@ import {
   getTodayStr,
   getDetailedPackageValidity,
 } from '../utils/packageExpiry';
+import {
+  RedemptionCalendarPicker,
+  isWeekendDateStr,
+  getNextValidWorkdayStr,
+} from './RedemptionCalendarPicker';
 
 interface MealPlansSectionProps {
   language: Language;
@@ -55,13 +60,9 @@ export const MealPlansSection: React.FC<MealPlansSectionProps> = ({
 
   // Customer Reference: Interactive Validity & Holiday Checker
   const [calcSelectedPlanId, setCalcSelectedPlanId] = useState<string>('plan-20-day-transformation');
-  const [calcStartDate, setCalcStartDate] = useState<string>(() => {
-    const d = new Date();
-    const day = d.getDay();
-    if (day === 6) d.setDate(d.getDate() + 2); // Saturday -> next Monday
-    else if (day === 0) d.setDate(d.getDate() + 1); // Sunday -> next Monday
-    return d.toISOString().split('T')[0];
-  });
+  const [calcStartDate, setCalcStartDate] = useState<string>(() =>
+    getNextValidWorkdayStr(0, siteSettings?.disabledDeliveryDates || [])
+  );
   const [showValidityCalculator, setShowValidityCalculator] = useState<boolean>(true);
 
   // WhatsApp concierge for Big Group orders
@@ -216,14 +217,23 @@ export const MealPlansSection: React.FC<MealPlansSectionProps> = ({
                       </div>
                     </div>
 
-                    {/* Quick Date Presets */}
-                    <div className="flex items-center gap-2 text-xs">
-                      <span className="text-stone-400 text-[11px] font-semibold">{isEn ? 'Start Date:' : '首餐日期：'}</span>
-                      <input
-                        type="date"
+                    {/* Quick Date Presets (Mon-Fri Calendar with Sat & Sun OFF) */}
+                    <div className="w-full md:w-80">
+                      <span className="text-stone-300 text-[11px] font-semibold block mb-1">
+                        {isEn ? 'Start Date (Mon–Fri Only · Sat & Sun OFF):' : '首餐日期（仅限周一至周五 · 周末关闭）：'}
+                      </span>
+                      <RedemptionCalendarPicker
                         value={calcStartDate}
-                        onChange={(e) => setCalcStartDate(e.target.value)}
-                        className="px-2.5 py-1 rounded-lg bg-stone-800 border border-stone-700 text-white font-mono text-xs focus:ring-1 focus:ring-emerald-500 focus:outline-none"
+                        onChange={(dStr) => {
+                          if (!isWeekendDateStr(dStr)) {
+                            setCalcStartDate(dStr);
+                          }
+                        }}
+                        language={language}
+                        disabledDates={siteSettings?.disabledDeliveryDates || []}
+                        defaultExpanded={false}
+                        compact={true}
+                        darkTheme={true}
                       />
                     </div>
                   </div>

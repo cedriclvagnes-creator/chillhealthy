@@ -74,6 +74,11 @@ import {
 import { ChillLogo } from './ChillLogo';
 import { MEAL_ITEMS } from '../data/menuData';
 import {
+  RedemptionCalendarPicker,
+  formatLocalYMD,
+  isWeekendDateStr,
+} from './RedemptionCalendarPicker';
+import {
   buildWhatsAppUrl,
   OFFICIAL_WA_DISPLAY,
   buildCustomerWhatsAppAutoReplyUrl,
@@ -1649,7 +1654,13 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
               >
                 <Clock className="w-3.5 h-3.5" />
                 <span>
-                  {language === 'en' ? 'Kitchen Orders & 5PM Report' : '后厨订单与5点报表'} ({redemptions.filter((r) => r.orderType !== 'Package Subscription').length})
+                  {language === 'en' ? 'Kitchen Orders & 5PM Report' : '后厨订单与5点报表'} (
+                  {
+                    reconcileRedemptionsFromMembers(members, redemptions, undefined, menuItems).filter(
+                      (r) => r.orderType !== 'Package Subscription'
+                    ).length
+                  }
+                  )
                 </span>
               </button>
 
@@ -3996,10 +4007,11 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                         <div className="flex flex-wrap gap-1.5">
                           {Array.from({ length: 7 }, (_, i) => {
                             const d = new Date();
+                            d.setHours(12, 0, 0, 0);
                             d.setDate(d.getDate() + i);
-                            const dateStr = d.toISOString().split('T')[0];
-                            const isOff = siteSettings.disabledDeliveryDates?.includes(dateStr);
+                            const dateStr = formatLocalYMD(d);
                             const isWeekend = d.getDay() === 0 || d.getDay() === 6;
+                            const isOff = isWeekend || siteSettings.disabledDeliveryDates?.includes(dateStr);
                             const label = d.toLocaleDateString(language === 'en' ? 'en-US' : 'zh-CN', {
                               weekday: 'short',
                               month: 'numeric',
@@ -4010,7 +4022,9 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                               <button
                                 key={dateStr}
                                 type="button"
+                                disabled={isWeekend}
                                 onClick={() => {
+                                  if (isWeekend) return;
                                   if (onToggleDisabledDeliveryDate) {
                                     onToggleDisabledDeliveryDate(dateStr);
                                     triggerToast(
@@ -4020,16 +4034,34 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                     );
                                   }
                                 }}
-                                className={`px-2.5 py-1 text-xs font-bold rounded-xl border transition-all cursor-pointer flex items-center gap-1.5 ${
-                                  isOff
-                                    ? 'bg-red-600 text-white border-red-700 shadow-2xs'
-                                    : 'bg-white text-stone-700 border-stone-300 hover:border-amber-400 hover:bg-amber-50/50'
+                                title={
+                                  isWeekend
+                                    ? language === 'en'
+                                      ? 'Saturday & Sunday are permanently turned OFF'
+                                      : '周六与周日固定关闭停送 (OFF)'
+                                    : undefined
+                                }
+                                className={`px-2.5 py-1 text-xs font-bold rounded-xl border transition-all flex items-center gap-1.5 ${
+                                  isWeekend
+                                    ? 'bg-red-100 text-red-700 border-red-300 cursor-not-allowed opacity-85'
+                                    : isOff
+                                    ? 'bg-red-600 text-white border-red-700 shadow-2xs cursor-pointer'
+                                    : 'bg-white text-stone-700 border-stone-300 hover:border-amber-400 hover:bg-amber-50/50 cursor-pointer'
                                 }`}
                               >
-                                {isOff ? <CalendarOff className="w-3 h-3 text-white" /> : <Calendar className="w-3 h-3 text-emerald-600" />}
-                                <span>{label}</span>
-                                {isOff && <span className="text-[10px] bg-red-800/80 px-1.5 py-0.2 rounded font-black">OFF</span>}
-                                {isWeekend && !isOff && <span className="text-[10px] text-stone-400">(W/E)</span>}
+                                {isOff ? (
+                                  <CalendarOff className={`w-3 h-3 ${isWeekend ? 'text-red-600' : 'text-white'}`} />
+                                ) : (
+                                  <Calendar className="w-3 h-3 text-emerald-600" />
+                                )}
+                                <span className={isWeekend ? 'line-through' : ''}>{label}</span>
+                                {isWeekend ? (
+                                  <span className="text-[10px] bg-red-600 text-white px-1.5 py-0.2 rounded font-black">
+                                    SAT/SUN OFF
+                                  </span>
+                                ) : (
+                                  isOff && <span className="text-[10px] bg-red-800/80 px-1.5 py-0.2 rounded font-black">OFF</span>
+                                )}
                               </button>
                             );
                           })}
@@ -4888,16 +4920,19 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                               <div>
                                 <label className="text-xs font-bold text-stone-700 block mb-1">
-                                  {language === 'en' ? 'Delivery Date' : '配送日期'} *
+                                  {language === 'en' ? 'Delivery Date (Mon–Fri Only · Sat & Sun OFF)' : '配送日期 (仅限周一至周五 · 周末关闭)'} *
                                 </label>
-                                <input
-                                  type="date"
-                                  required
+                                <RedemptionCalendarPicker
                                   value={editingOrder.deliveryDate}
-                                  onChange={(e) =>
-                                    setEditingOrder({ ...editingOrder, deliveryDate: e.target.value })
-                                  }
-                                  className="w-full text-xs px-3 py-2 rounded-xl border border-stone-200 focus:ring-2 focus:ring-emerald-600 focus:outline-none"
+                                  onChange={(dStr) => {
+                                    if (!isWeekendDateStr(dStr)) {
+                                      setEditingOrder({ ...editingOrder, deliveryDate: dStr });
+                                    }
+                                  }}
+                                  language={language}
+                                  disabledDates={siteSettings.disabledDeliveryDates || []}
+                                  defaultExpanded={false}
+                                  compact={true}
                                 />
                               </div>
 
@@ -5690,8 +5725,18 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                   TAB 5: CUSTOMER MEAL PACKAGE ORDERS & MEMBER INFO
                   ========================================================= */}
               {activeTab === 'members' && (() => {
+                let storedDeletedRedIds: string[] = [];
+                try {
+                  const rawDel = localStorage.getItem('chillhealthy_deleted_redemptions');
+                  if (rawDel) storedDeletedRedIds = JSON.parse(rawDel);
+                } catch {}
                 const activeMembersList = filterOutDeletedMembers(members);
-                const activeRedemptionsList = filterOutDeletedRedemptions(redemptions);
+                const activeRedemptionsList = reconcileRedemptionsFromMembers(
+                  activeMembersList,
+                  filterOutDeletedRedemptions(redemptions, storedDeletedRedIds),
+                  storedDeletedRedIds,
+                  menuItems
+                );
 
                 const filteredMembers = activeMembersList.filter((m) => {
                   const q = memberSearch.trim().toLowerCase();
@@ -6465,6 +6510,79 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                   </p>
                                 )}
                               </div>
+
+                              {/* Customer Delivery Log (Real-Time Redeemed Meals Record) */}
+                              {(() => {
+                                const memPhoneNorm = normalizeMalaysianPhone(mem.phone || mem.memberNumber || mem.id || '');
+                                const memberDeliveryLog = activeRedemptionsList.filter((r) => {
+                                  if (!r || r.orderType === 'Package Subscription') return false;
+                                  const rPhoneNorm = normalizeMalaysianPhone(r.memberPhone || r.memberId || '');
+                                  return (
+                                    r.memberId === mem.id ||
+                                    (memPhoneNorm && rPhoneNorm && memPhoneNorm === rPhoneNorm)
+                                  );
+                                });
+
+                                return (
+                                  <div className="bg-stone-50/90 p-2.5 rounded-xl border border-stone-200/80 space-y-2">
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="text-[11px] font-extrabold text-stone-800 flex items-center gap-1.5">
+                                        <Utensils className="w-3.5 h-3.5 text-emerald-700" />
+                                        <span>
+                                          {language === 'en' ? 'Customer Delivery Log' : '顾客订餐派送记录'}
+                                        </span>
+                                      </span>
+                                      <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                                        {memberDeliveryLog.length} {language === 'en' ? 'Redeemed' : '笔记录'}
+                                      </span>
+                                    </div>
+
+                                    {memberDeliveryLog.length === 0 ? (
+                                      <p className="text-[11px] text-stone-400 italic">
+                                        {language === 'en'
+                                          ? 'No meals redeemed yet.'
+                                          : '暂无餐品兑换记录。'}
+                                      </p>
+                                    ) : (
+                                      <div className="max-h-36 overflow-y-auto space-y-1.5 pr-1">
+                                        {memberDeliveryLog.map((logItem) => (
+                                          <div
+                                            key={logItem.id}
+                                            className="p-2 rounded-lg bg-white border border-stone-200/80 flex items-center justify-between gap-2 text-[11px]"
+                                          >
+                                            <div className="min-w-0 flex-1">
+                                              <p className="font-bold text-stone-900 truncate">
+                                                {logItem.quantity && logItem.quantity > 1 ? `${logItem.quantity}x ` : ''}
+                                                {language === 'en' ? logItem.mealName : logItem.mealNameZh || logItem.mealName}
+                                              </p>
+                                              <p className="text-[10px] text-stone-500 flex items-center gap-1.5 mt-0.5">
+                                                <span className="font-mono font-bold text-emerald-800">
+                                                  #{logItem.orderNumber || logItem.id}
+                                                </span>
+                                                <span>·</span>
+                                                <span>{logItem.deliveryDate}</span>
+                                              </p>
+                                            </div>
+                                            <span
+                                              className={`text-[9px] font-bold px-2 py-0.5 rounded-full shrink-0 border ${
+                                                logItem.status === 'Delivered'
+                                                  ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                                  : logItem.status === 'Out for Delivery'
+                                                  ? 'bg-sky-100 text-sky-800 border-sky-300'
+                                                  : logItem.status === 'Prepping in Kitchen'
+                                                  ? 'bg-amber-100 text-amber-800 border-amber-300'
+                                                  : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                              }`}
+                                            >
+                                              {logItem.status}
+                                            </span>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })()}
                             </div>
 
                             {/* Bottom Controls: Quick adjustments & Edit & WhatsApp */}

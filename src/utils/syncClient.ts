@@ -287,28 +287,32 @@ export function reconcileRedemptionsFromMembers(
         continue;
       }
 
-      // Check if an unclaimed existing redemption matches this member + deliveryDate + mealName
-      const matchingExisting = memberExistingMealReds.find(
-        (r) =>
-          r.id &&
-          !claimedExistingRedIds.has(r.id) &&
+      // Check if an unclaimed existing redemption matches this member + deliveryDate + mealName (or same creation timestamp)
+      const tsNum = Number(idDigits);
+      const matchingExisting = memberExistingMealReds.find((r) => {
+        if (!r.id || claimedExistingRedIds.has(r.id)) return false;
+        const rCreatedMs = r.createdAt ? new Date(r.createdAt).getTime() : 0;
+        if (tsNum > 1700000000000 && rCreatedMs > 1700000000000 && Math.abs(rCreatedMs - tsNum) < 2500) {
+          return true;
+        }
+        return (
           r.deliveryDate === deliveryDate &&
           (r.mealName || '').trim().toLowerCase() === rawMealName.toLowerCase() &&
           (r.quantity || 1) === qty
-      );
+        );
+      });
 
       if (matchingExisting && matchingExisting.id) {
         claimedExistingRedIds.add(matchingExisting.id);
         continue;
       }
 
-      // Reconstruct the missing MealRedemption order for Back Office Kitchen Orders
+      // Reconstruct the missing MealRedemption order for Back Office Kitchen Orders & Customer Delivery Log
       const matchedMeal = catalog.find(
         (item) =>
           item.name.trim().toLowerCase() === rawMealName.toLowerCase() ||
           item.nameZh.trim() === rawMealName
       );
-      const tsNum = Number(idDigits);
       const createdIso =
         tsNum > 1700000000000 && tsNum < 2500000000000
           ? new Date(tsNum).toISOString()
@@ -347,8 +351,32 @@ export function reconcileRedemptionsFromMembers(
     }
   }
 
+  // Deduplicate if both an original order number and a fallback suffix-4 reconstructed order share the exact same createdAt timestamp
+  const bySignature = new Map<string, MealRedemption>();
+  for (const r of result) {
+    if (!r) continue;
+    if (r.orderType === 'Package Subscription' || !r.createdAt) {
+      bySignature.set(r.id || Math.random().toString(), r);
+      continue;
+    }
+    const createdMs = new Date(r.createdAt).getTime();
+    const mPhone = normalizeMalaysianPhone(r.memberPhone || r.memberId || '') || r.memberId;
+    const sig = `${mPhone}|${r.deliveryDate}|${(r.mealName || '').trim().toLowerCase()}|${createdMs}`;
+    const existing = bySignature.get(sig);
+    if (!existing) {
+      bySignature.set(sig, r);
+    } else {
+      const suffix4 = String(createdMs).slice(-4);
+      const isRDerived = (r.id || '').endsWith(`-${suffix4}`);
+      const isExistingDerived = (existing.id || '').endsWith(`-${suffix4}`);
+      if (isExistingDerived && !isRDerived) {
+        bySignature.set(sig, r);
+      }
+    }
+  }
+
   // Sort redemptions newest first by createdAt
-  return result.sort((a, b) => {
+  return Array.from(bySignature.values()).sort((a, b) => {
     const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
     const tB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
     return tB - tA;
@@ -496,8 +524,18 @@ export function mergeSingleMember(existing: MemberAccount, incoming: MemberAccou
     ? new Date(incoming.registeredAt).getTime()
     : 0;
 
+  const existingCreditsCount = Array.isArray(existing.creditsHistory)
+    ? existing.creditsHistory.length
+    : 0;
+  const incomingCreditsCount = Array.isArray(incoming.creditsHistory)
+    ? incoming.creditsHistory.length
+    : 0;
+
   const isIncomingNewerOrEqual =
-    Number.isNaN(existingTime) || (!Number.isNaN(incomingTime) && incomingTime >= existingTime);
+    Number.isNaN(existingTime) ||
+    (!Number.isNaN(incomingTime) &&
+      (incomingTime > existingTime ||
+        (incomingTime === existingTime && incomingCreditsCount >= existingCreditsCount)));
   const primary = isIncomingNewerOrEqual ? incoming : existing;
   const secondary = isIncomingNewerOrEqual ? existing : incoming;
 
@@ -507,6 +545,7 @@ export function mergeSingleMember(existing: MemberAccount, incoming: MemberAccou
       mergedCreditsMap.set(c.id, c);
     }
   }
+  const mergedCreditsList = Array.from(mergedCreditsMap.values());
 
   const mergedReceiptsMap = new Map<string, NonNullable<MemberAccount['officialReceipts']>[0]>();
   for (const r of [...(secondary.officialReceipts || []), ...(primary.officialReceipts || [])]) {
@@ -526,13 +565,59 @@ export function mergeSingleMember(existing: MemberAccount, incoming: MemberAccou
         existing.activePackage.signupOrderNo === incoming.activePackage.signupOrderNo) ||
       (existing.activePackage.planId === incoming.activePackage.planId &&
         existing.activePackage.purchasedDate === incoming.activePackage.purchasedDate);
-    if (isSameOrder && (existing.activePackage.adminConfirmed || incoming.activePackage.adminConfirmed)) {
+    if (isSameOrder) {
+      const totalRedeemedInCredits = mergedCreditsList
+        .filter((c) => c && c.type === 'redeem')
+        .reduce((sum, c) => sum + Math.abs(c.amount || 1), 0);
+      const totalRefundedInCredits = mergedCreditsList
+        .filter((c) => c && (c.type === 'refund' || c.type === 'bonus' || c.type === 'revive'))
+        .reduce((sum, c) => sum + Math.abs(c.amount || 0), 0);
+      const baseTotal = Math.max(
+        primary.activePackage.totalMeals || 0,
+        secondary.activePackage.totalMeals || 0
+      );
+      const expectedMaxRemaining = Math.max(
+        0,
+        baseTotal + totalRefundedInCredits - totalRedeemedInCredits
+      );
+      const candidateRemaining = Math.min(
+        primary.activePackage.remainingMeals,
+        expectedMaxRemaining
+      );
+
       resolvedActivePackage = {
         ...secondary.activePackage,
         ...primary.activePackage,
-        adminConfirmed: true,
+        remainingMeals: candidateRemaining,
+        isActivated: Boolean(
+          primary.activePackage.isActivated ||
+            secondary.activePackage.isActivated ||
+            totalRedeemedInCredits > 0
+        ),
+        firstRedeemedDate:
+          primary.activePackage.firstRedeemedDate || secondary.activePackage.firstRedeemedDate,
+        adminConfirmed: Boolean(
+          existing.activePackage.adminConfirmed || incoming.activePackage.adminConfirmed
+        ),
         adminConfirmedAt:
           primary.activePackage.adminConfirmedAt || secondary.activePackage.adminConfirmedAt,
+      };
+    }
+  } else if (resolvedActivePackage) {
+    const totalRedeemedInCredits = mergedCreditsList
+      .filter((c) => c && c.type === 'redeem')
+      .reduce((sum, c) => sum + Math.abs(c.amount || 1), 0);
+    const totalRefundedInCredits = mergedCreditsList
+      .filter((c) => c && (c.type === 'refund' || c.type === 'bonus' || c.type === 'revive'))
+      .reduce((sum, c) => sum + Math.abs(c.amount || 0), 0);
+    const expectedMaxRemaining = Math.max(
+      0,
+      (resolvedActivePackage.totalMeals || 0) + totalRefundedInCredits - totalRedeemedInCredits
+    );
+    if (totalRedeemedInCredits > 0 && resolvedActivePackage.remainingMeals > expectedMaxRemaining) {
+      resolvedActivePackage = {
+        ...resolvedActivePackage,
+        remainingMeals: expectedMaxRemaining,
       };
     }
   }
@@ -562,9 +647,11 @@ export function mergeSingleMember(existing: MemberAccount, incoming: MemberAccou
     registeredAt: secondary.registeredAt || primary.registeredAt || new Date().toISOString(),
     updatedAt: primary.updatedAt || secondary.updatedAt || new Date().toISOString(),
     activePackage: resolvedActivePackage,
-    creditsHistory: Array.from(mergedCreditsMap.values()),
+    creditsHistory: mergedCreditsList,
     officialReceipts:
-      mergedReceiptsMap.size > 0 ? Array.from(mergedReceiptsMap.values()) : primary.officialReceipts || secondary.officialReceipts,
+      mergedReceiptsMap.size > 0
+        ? Array.from(mergedReceiptsMap.values())
+        : primary.officialReceipts || secondary.officialReceipts,
   };
 }
 

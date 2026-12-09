@@ -716,7 +716,11 @@ export default function App() {
         } catch {}
       }
 
-      if (Array.isArray(payload.redemptions) || payload.upsertRedemption) {
+      if (
+        Array.isArray(payload.redemptions) ||
+        payload.upsertRedemption ||
+        Array.isArray(payload.members)
+      ) {
         const rawIncomingReds = [
           ...(Array.isArray(payload.redemptions) ? payload.redemptions : []),
           ...(payload.upsertRedemption ? [payload.upsertRedemption] : []),
@@ -771,10 +775,12 @@ export default function App() {
             localStorage.setItem('chillhealthy_redemptions', JSON.stringify(resolvedReds));
           } catch {}
 
-          const serverRedIds = new Set(cleanRedemptions.map((r) => r.id).filter(Boolean));
-          const unsyncedNewRed = resolvedReds.find((r) => r.id && !serverRedIds.has(r.id));
-          if (unsyncedNewRed) {
-            void pushSyncStore({ upsertRedemption: unsyncedNewRed, redemptions: resolvedReds });
+          if (Array.isArray(payload.redemptions)) {
+            const serverRedIds = new Set(cleanRedemptions.map((r) => r.id).filter(Boolean));
+            const unsyncedNewRed = resolvedReds.find((r) => r.id && !serverRedIds.has(r.id));
+            if (unsyncedNewRed) {
+              void pushSyncStore({ upsertRedemption: unsyncedNewRed, redemptions: resolvedReds });
+            }
           }
 
           return resolvedReds;
@@ -838,19 +844,38 @@ export default function App() {
         });
       }
 
-      if (Array.isArray(keyPayload.redemptions) && keyPayload.redemptions.length > 0) {
+      if (
+        (Array.isArray(keyPayload.redemptions) && keyPayload.redemptions.length > 0) ||
+        keyPayload.member
+      ) {
         setRedemptions((prevReds) => {
+          let storedDeletedRedIds: string[] = [];
+          try {
+            const rawDel = localStorage.getItem('chillhealthy_deleted_redemptions');
+            if (rawDel) storedDeletedRedIds = JSON.parse(rawDel);
+          } catch {}
+
           const map = new Map<string, MealRedemption>();
           for (const r of prevReds) {
             if (r && r.id) map.set(r.id, r);
           }
-          for (const r of keyPayload.redemptions!) {
+          for (const r of keyPayload.redemptions || []) {
             if (r && r.id) {
               const existing = map.get(r.id);
-              map.set(r.id, existing ? { ...existing, ...r } : r);
+              map.set(r.id, existing ? mergeSingleRedemption(existing, r) : r);
             }
           }
-          const nextReds = Array.from(map.values());
+          const cleanReds = filterOutDeletedRedemptions(
+            Array.from(map.values()),
+            storedDeletedRedIds
+          );
+          const nextReds = keyPayload.member
+            ? reconcileRedemptionsFromMembers(
+                [keyPayload.member],
+                cleanReds,
+                storedDeletedRedIds
+              )
+            : cleanReds;
           try {
             localStorage.setItem('chillhealthy_redemptions', JSON.stringify(nextReds));
           } catch {}
@@ -1223,6 +1248,44 @@ export default function App() {
         const memberKey = buildMemberSyncKey(found.phone || found.memberNumber || found.id);
         if (memberKey) {
           void fetchMemberKeySyncData(memberKey).then((remoteKeyData) => {
+            if (remoteKeyData?.member && !isLegacyDeletedSeedAccount(remoteKeyData.member)) {
+              const mergedList = mergeMembersLists([found], [remoteKeyData.member], remoteKeyData.member);
+              const latestMem = mergedList[0] || found;
+              setCurrentMember(latestMem);
+              setMembers((prev) => mergeMembersLists(prev, [latestMem], latestMem));
+            }
+            if (
+              (Array.isArray(remoteKeyData?.redemptions) && remoteKeyData!.redemptions!.length > 0) ||
+              remoteKeyData?.member
+            ) {
+              setRedemptions((prevReds) => {
+                let storedDeletedRedIds: string[] = [];
+                try {
+                  const rawDel = localStorage.getItem('chillhealthy_deleted_redemptions');
+                  if (rawDel) storedDeletedRedIds = JSON.parse(rawDel);
+                } catch {}
+                const map = new Map<string, MealRedemption>();
+                for (const r of [...prevReds, ...(remoteKeyData?.redemptions || [])]) {
+                  if (r && r.id) {
+                    const prev = map.get(r.id);
+                    map.set(r.id, prev ? mergeSingleRedemption(prev, r) : r);
+                  }
+                }
+                const cleanReds = filterOutDeletedRedemptions(
+                  Array.from(map.values()),
+                  storedDeletedRedIds
+                );
+                const nextReds = reconcileRedemptionsFromMembers(
+                  [remoteKeyData?.member || found],
+                  cleanReds,
+                  storedDeletedRedIds
+                );
+                try {
+                  localStorage.setItem('chillhealthy_redemptions', JSON.stringify(nextReds));
+                } catch {}
+                return nextReds;
+              });
+            }
             if (remoteKeyData?.cart && Array.isArray(remoteKeyData.cart) && remoteKeyData.cart.length > 0) {
               setCart(remoteKeyData.cart);
             } else {

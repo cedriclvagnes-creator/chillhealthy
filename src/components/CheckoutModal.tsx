@@ -24,6 +24,11 @@ import { CartItem, Language, SiteSettings, MemberAccount, MealRedemption } from 
 import { DuitNowPaymentCard } from './DuitNowPaymentCard';
 import { getMalaysiaHolidayInfo } from '../utils/malaysiaHolidays';
 import {
+  RedemptionCalendarPicker,
+  isWeekendDateStr,
+  getNextValidWorkdayStr,
+} from './RedemptionCalendarPicker';
+import {
   getMemberReferralCode,
   findMemberByReferralCode,
   checkReferralRewardEligibility,
@@ -202,20 +207,19 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     setReferralError('');
   };
 
-  const [deliveryDate, setDeliveryDate] = useState(() => {
-    // Next available active delivery workday (Monday - Friday, excluding admin/bank holiday off dates)
-    const d = new Date();
-    d.setDate(d.getDate() + 1);
-    for (let i = 0; i < 30; i++) {
-      const day = d.getDay();
-      const str = d.toISOString().split('T')[0];
-      if (day !== 0 && day !== 6 && !siteSettings.disabledDeliveryDates?.includes(str)) {
-        return str;
-      }
-      d.setDate(d.getDate() + 1);
+  const [deliveryDate, setDeliveryDate] = useState(() =>
+    getNextValidWorkdayStr(1, siteSettings.disabledDeliveryDates || [])
+  );
+
+  useEffect(() => {
+    if (
+      !deliveryDate ||
+      isWeekendDateStr(deliveryDate) ||
+      siteSettings.disabledDeliveryDates?.includes(deliveryDate)
+    ) {
+      setDeliveryDate(getNextValidWorkdayStr(1, siteSettings.disabledDeliveryDates || []));
     }
-    return d.toISOString().split('T')[0];
-  });
+  }, [deliveryDate, siteSettings.disabledDeliveryDates]);
 
   const [deliverySlot, setDeliverySlot] = useState<'Lunch (10:00 AM – 2:00 PM)' | 'Dinner (3:00 PM – 7:00 PM)' | 'Both Lunch & Dinner'>(
     'Lunch (10:00 AM – 2:00 PM)'
@@ -1116,35 +1120,30 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             </div>
 
             {/* Delivery Schedule notice: Lunch & Dinner Available */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-3">
               <div>
-                <label className="text-xs font-bold text-stone-700 block mb-1 flex items-center gap-1.5">
-                  <Calendar className="w-3.5 h-3.5 text-emerald-700" />
-                  <span>{language === 'en' ? 'First Delivery Date' : '首送生效日期'}</span>
+                <label className="text-xs font-bold text-stone-700 block mb-1.5 flex items-center justify-between">
+                  <span className="flex items-center gap-1.5">
+                    <Calendar className="w-3.5 h-3.5 text-emerald-700" />
+                    <span>{language === 'en' ? 'First Delivery Date (Mon – Fri Only)' : '首送生效日期 (仅限周一至周五)'}</span>
+                  </span>
+                  <span className="text-[10px] text-red-700 bg-red-50 px-2 py-0.5 rounded-full font-extrabold border border-red-200">
+                    {language === 'en' ? 'Sat & Sun OFF' : '周六/周日关闭'}
+                  </span>
                 </label>
-                <input
-                  type="date"
+                <RedemptionCalendarPicker
                   value={deliveryDate}
-                  onChange={(e) => setDeliveryDate(e.target.value)}
-                  className="w-full text-xs px-3 py-2.5 rounded-xl border border-stone-200 bg-white"
+                  onChange={(dStr) => {
+                    if (!isWeekendDateStr(dStr) && !siteSettings.disabledDeliveryDates?.includes(dStr)) {
+                      setDeliveryDate(dStr);
+                    }
+                  }}
+                  language={language}
+                  minDate={getNextValidWorkdayStr(1, siteSettings.disabledDeliveryDates || [])}
+                  disabledDates={siteSettings.disabledDeliveryDates || []}
+                  defaultExpanded={false}
+                  compact={true}
                 />
-                {siteSettings.disabledDeliveryDates?.includes(deliveryDate) && (() => {
-                  const hol = getMalaysiaHolidayInfo(deliveryDate);
-                  return (
-                    <div className="mt-1.5 p-2 rounded-lg bg-amber-50 border border-amber-300 text-[11px] text-amber-900 font-semibold flex items-start gap-1.5">
-                      <AlertCircle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
-                      <span>
-                        {language === 'en'
-                          ? hol
-                            ? `🇲🇾 Notice: ${deliveryDate} is a Malaysia Bank Public Holiday (${hol.nameEn}). Delivery is turned off. Please select another workday.`
-                            : `⚠️ Notice: ${deliveryDate} is turned off by kitchen administration. Please select another date.`
-                          : hol
-                            ? `🇲🇾 提示：${deliveryDate} 为马来西亚银行法定公假（${hol.nameZh}），已暂停配送。请选择其他工作日。`
-                            : `⚠️ 提示：${deliveryDate} 已暂停配送，请选择其他配送日期。`}
-                      </span>
-                    </div>
-                  );
-                })()}
               </div>
 
               <div>

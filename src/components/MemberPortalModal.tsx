@@ -78,8 +78,19 @@ import {
   mergeMembersLists,
   filterOutDeletedMembers,
   filterOutDeletedRedemptions,
+  reconcileRedemptionsFromMembers,
+  buildMemberSyncKey,
   fetchMemberKeySyncData,
+  subscribeToMemberKeySync,
 } from '../utils/syncClient';
+
+import {
+  RedemptionCalendarPicker,
+  formatLocalYMD,
+  parseLocalYMD,
+  isWeekendDateStr,
+  getNextValidWorkdayStr,
+} from './RedemptionCalendarPicker';
 
 interface MemberPortalModalProps {
   isOpen: boolean;
@@ -109,27 +120,25 @@ interface MemberPortalModalProps {
   onSelectMeal?: (meal: MealItem) => void;
 }
 
-// Utility: get next workday (Mon-Fri) string YYYY-MM-DD
-function getNextWorkday(offsetDays = 1): string {
-  const d = new Date();
-  d.setDate(d.getDate() + offsetDays);
-  // If Saturday (6), skip to Monday (+2)
-  if (d.getDay() === 6) d.setDate(d.getDate() + 2);
-  // If Sunday (0), skip to Monday (+1)
-  if (d.getDay() === 0) d.setDate(d.getDate() + 1);
-  return d.toISOString().split('T')[0];
+// Utility: get next workday (Mon-Fri, excluding Saturday, Sunday, and disabled dates) string YYYY-MM-DD in local time
+function getNextWorkday(offsetDays = 1, disabledDates: string[] = []): string {
+  return getNextValidWorkdayStr(offsetDays, disabledDates);
 }
 
-// Utility: get upcoming N workdays (Mon-Fri only)
-function getUpcomingWorkdays(count = 5): string[] {
+// Utility: get upcoming N workdays (Mon-Fri only, strictly excluding Saturday, Sunday, and disabled dates)
+function getUpcomingWorkdays(count = 5, disabledDates: string[] = []): string[] {
   const days: string[] = [];
   const current = new Date();
+  current.setHours(12, 0, 0, 0);
   current.setDate(current.getDate() + 1);
 
-  while (days.length < count) {
+  let guard = 0;
+  while (days.length < count && guard < 90) {
+    guard++;
     const dayOfWeek = current.getDay();
-    if (dayOfWeek !== 0 && dayOfWeek !== 6) {
-      days.push(current.toISOString().split('T')[0]);
+    const ymd = formatLocalYMD(current);
+    if (dayOfWeek !== 0 && dayOfWeek !== 6 && !disabledDates.includes(ymd)) {
+      days.push(ymd);
     }
     current.setDate(current.getDate() + 1);
   }
@@ -290,7 +299,9 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
   }, [menuItems, siteSettings.outOfStockDishes]);
 
   // Daily Meal Form state
-  const [selectedDate, setSelectedDate] = useState(() => getNextWorkday(1));
+  const [selectedDate, setSelectedDate] = useState(() =>
+    getNextWorkday(1, siteSettings.disabledDeliveryDates || [])
+  );
   const [selectedSlot, setSelectedSlot] = useState('Lunch (10:00 AM – 2:00 PM)');
   const [selectedMealId, setSelectedMealId] = useState(
     () => menuItems.find((m) => !m.isOutOfStock && !siteSettings.outOfStockDishes?.includes(m.id))?.id || menuItems[0]?.id || ''
@@ -298,6 +309,17 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
   const [mealQuantity, setMealQuantity] = useState(1);
   const [dietaryNotes, setDietaryNotes] = useState('');
   const [redemptionSuccessMsg, setRedemptionSuccessMsg] = useState('');
+
+  // Auto-correct selectedDate if it ever lands on a Saturday, Sunday, or disabled delivery date
+  useEffect(() => {
+    if (
+      !selectedDate ||
+      isWeekendDateStr(selectedDate) ||
+      siteSettings.disabledDeliveryDates?.includes(selectedDate)
+    ) {
+      setSelectedDate(getNextWorkday(1, siteSettings.disabledDeliveryDates || []));
+    }
+  }, [selectedDate, siteSettings.disabledDeliveryDates]);
 
   // Keep selectedMealId pointing to an in-stock dish if the currently selected dish becomes Out of Stock
   useEffect(() => {
@@ -354,18 +376,99 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
   // History sub-tab: 'deliveries' (meal deliveries) or 'refunds' (quota refund & balance records) or 'receipts' (official receipts)
   const [historySubTab, setHistorySubTab] = useState<'deliveries' | 'refunds' | 'receipts'>('deliveries');
 
-  // Advance Multi-Day Planner state
-  const upcomingWorkdays = useMemo(() => getUpcomingWorkdays(5), []);
+  // Advance Multi-Day Planner state (strictly Mon-Fri, Saturday & Sunday OFF)
+  const upcomingWorkdays = useMemo(
+    () => getUpcomingWorkdays(5, siteSettings.disabledDeliveryDates || []),
+    [siteSettings.disabledDeliveryDates]
+  );
   const [batchSchedule, setBatchSchedule] = useState<{ [date: string]: string }>({});
 
   // Active Member & Package lookup ensures real-time sync with admin confirmations
-  const memberPhoneClean = (currentMember?.phone || '').replace(/\D/g, '');
-  const effectiveMember =
-    members.find(
-      (m) =>
-        m.id === currentMember?.id ||
-        (memberPhoneClean && (m.phone || '').replace(/\D/g, '') === memberPhoneClean)
-    ) || currentMember;
+  const memberPhoneClean = normalizeMalaysianPhone(currentMember?.phone || currentMember?.id || '') || (currentMember?.phone || '').replace(/\D/g, '');
+  const [liveSyncedMember, setLiveSyncedMember] = useState<MemberAccount | null>(null);
+  const [liveSyncedRedemptions, setLiveSyncedRedemptions] = useState<MealRedemption[]>([]);
+
+  const effectiveMember = useMemo(() => {
+    if (!currentMember) return null;
+    const fromPool = members.find((m) =>
+      doesMemberMatchLoginInput(m, currentMember.phone || currentMember.memberNumber || currentMember.id)
+    );
+    if (liveSyncedMember && doesMemberMatchLoginInput(liveSyncedMember, currentMember.phone || currentMember.id)) {
+      const merged = mergeMembersLists(
+        fromPool ? [fromPool] : [currentMember],
+        [liveSyncedMember],
+        currentMember
+      );
+      return merged[0] || fromPool || currentMember;
+    }
+    return fromPool || currentMember;
+  }, [members, currentMember, liveSyncedMember]);
+
+  // Real-time listener & immediate pull on open / tab switch so Customer Delivery Logs always reflect the latest redemptions
+  useEffect(() => {
+    if (!isOpen || !currentMember) return;
+    const syncKey = buildMemberSyncKey(currentMember.phone || currentMember.memberNumber || currentMember.id);
+    if (!syncKey) return;
+
+    void fetchMemberKeySyncData(syncKey).then((data) => {
+      if (data?.member) setLiveSyncedMember(data.member);
+      if (Array.isArray(data?.redemptions) && data!.redemptions!.length > 0) {
+        setLiveSyncedRedemptions((prev) => {
+          const map = new Map<string, MealRedemption>();
+          for (const r of [...prev, ...data!.redemptions!]) {
+            if (r && r.id) map.set(r.id, r);
+          }
+          return Array.from(map.values());
+        });
+      }
+    });
+
+    const unsub = subscribeToMemberKeySync(syncKey, (data) => {
+      if (data?.member) setLiveSyncedMember(data.member);
+      if (Array.isArray(data?.redemptions) && data.redemptions.length > 0) {
+        setLiveSyncedRedemptions((prev) => {
+          const map = new Map<string, MealRedemption>();
+          for (const r of [...prev, ...data.redemptions!]) {
+            if (r && r.id) map.set(r.id, r);
+          }
+          return Array.from(map.values());
+        });
+      }
+    });
+
+    return () => unsub();
+  }, [isOpen, currentMember?.id, currentMember?.phone, portalTab]);
+
+  const reconciledAllRedemptions = useMemo(() => {
+    let storedDeletedRedIds: string[] = [];
+    try {
+      const rawDel = localStorage.getItem('chillhealthy_deleted_redemptions');
+      if (rawDel) storedDeletedRedIds = JSON.parse(rawDel);
+    } catch {}
+
+    const map = new Map<string, MealRedemption>();
+    for (const r of [...liveSyncedRedemptions, ...(allRedemptions || [])]) {
+      if (r && r.id) {
+        const prev = map.get(r.id);
+        map.set(r.id, prev ? { ...prev, ...r } : r);
+      }
+    }
+
+    const activePool = effectiveMember ? [effectiveMember, ...members] : members;
+    const cleanReds = filterOutDeletedRedemptions(Array.from(map.values()), storedDeletedRedIds);
+    return reconcileRedemptionsFromMembers(activePool, cleanReds, storedDeletedRedIds, menuItems);
+  }, [liveSyncedRedemptions, allRedemptions, effectiveMember, members, menuItems]);
+
+  const isRedemptionForCurrentMember = (r: MealRedemption): boolean => {
+    const targetMember = effectiveMember || currentMember;
+    if (!targetMember || !r) return false;
+    if (r.memberId === targetMember.id || (currentMember && r.memberId === currentMember.id)) return true;
+    const targetNorm = normalizeMalaysianPhone(targetMember.phone || targetMember.memberNumber || targetMember.id || '');
+    const rNorm = normalizeMalaysianPhone(r.memberPhone || r.memberId || '');
+    if (targetNorm && rNorm && targetNorm === rNorm) return true;
+    return doesMemberMatchLoginInput(targetMember, r.memberPhone || r.memberId || '');
+  };
+
   const activePkg = effectiveMember?.activePackage;
   const expInfo = useMemo(() => {
     if (!activePkg) return null;
@@ -405,13 +508,34 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
     return getMaxRedeemableMealsPerDay(activePkg.planId, activePkg.planName, packages);
   }, [activePkg, packages]);
 
+  // Existing bookings by date for this member (for calendar badges)
+  const bookedQtyByDate = useMemo(() => {
+    const map: Record<string, number> = {};
+    if (!currentMember) return map;
+    for (const r of reconciledAllRedemptions) {
+      if (
+        r.orderType !== 'Package Subscription' &&
+        isRedemptionForCurrentMember(r) &&
+        r.deliveryDate &&
+        r.status !== 'Cancelled'
+      ) {
+        map[r.deliveryDate] = (map[r.deliveryDate] || 0) + (r.quantity || 1);
+      }
+    }
+    return map;
+  }, [currentMember, effectiveMember, reconciledAllRedemptions]);
+
   // Existing bookings on selected date for this member
   const existingBookingsOnSelectedDate = useMemo(() => {
     if (!currentMember || !selectedDate) return [];
-    return allRedemptions.filter(
-      (r) => r.memberId === currentMember.id && r.deliveryDate === selectedDate && r.status !== 'Cancelled'
+    return reconciledAllRedemptions.filter(
+      (r) =>
+        r.orderType !== 'Package Subscription' &&
+        isRedemptionForCurrentMember(r) &&
+        r.deliveryDate === selectedDate &&
+        r.status !== 'Cancelled'
     );
-  }, [currentMember, selectedDate, allRedemptions]);
+  }, [currentMember, effectiveMember, selectedDate, reconciledAllRedemptions]);
 
   const alreadyBookedQtyOnSelectedDate = useMemo(() => {
     return existingBookingsOnSelectedDate.reduce((sum, r) => sum + (r.quantity || 1), 0);
@@ -968,12 +1092,13 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
 
     const doSubmitRedemption = () => {
       const orderNo = generateUniqueOrderNumber('CH');
-      const success = onRedeemMeal({
+      const targetMem = effectiveMember || currentMember;
+      const redemptionPayload = {
         orderNumber: orderNo,
-        orderType: 'Meal Plan Redemption',
-        memberId: currentMember.id,
-        memberName: currentMember.name,
-        memberPhone: currentMember.phone,
+        orderType: 'Meal Plan Redemption' as const,
+        memberId: targetMem.id,
+        memberName: targetMem.name,
+        memberPhone: targetMem.phone,
         deliveryDate: selectedDate,
         deliverySlot: selectedSlot,
         deliveryAddress: currentAddress,
@@ -987,10 +1112,19 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
         dietaryNotes,
         recipeStandard: 'Standard Chef Recipe' as const,
         autoReplySent: false,
-      });
+      };
+      const success = onRedeemMeal(redemptionPayload);
 
       if (success) {
-        const remainingAfter = Math.max(0, (currentMember.activePackage?.remainingMeals || 1) - mealQuantity);
+        const immediateTicket: MealRedemption = {
+          ...redemptionPayload,
+          id: orderNo,
+          status: 'Pending',
+          createdAt: new Date().toISOString(),
+        };
+        setLiveSyncedRedemptions((prev) => [immediateTicket, ...prev.filter((r) => r.id !== orderNo)]);
+
+        const remainingAfter = Math.max(0, (activePkg?.remainingMeals || 1) - mealQuantity);
 
         // Pre-build optional notification message for CHILL Healthy Kitchen WhatsApp
         const kitchenNotificationMsg =
@@ -998,8 +1132,8 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
           `*Member Meal Booking Notification*\n` +
           `━━━━━━━━━━━━━━━━━━━\n` +
           `📋 *订单编号 / Order No:* #${orderNo}\n` +
-          `👤 *会员姓名 / Member Name:* ${currentMember.name}\n` +
-          `📞 *会员电话 / Phone:* ${currentMember.phone}\n` +
+          `👤 *会员姓名 / Member Name:* ${targetMem.name}\n` +
+          `📞 *会员电话 / Phone:* ${targetMem.phone}\n` +
           `🥗 *预订餐品 / Item:* ${mealQuantity}x ${chosenMeal.name} (${chosenMeal.nameZh})\n` +
           `📅 *送餐日期 / Date:* ${selectedDate}\n` +
           `⏰ *送餐时段 / Slot:* ${selectedSlot}\n` +
@@ -1040,8 +1174,12 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
     };
 
     // Pre-check for existing booking on selected date to prevent accidental double booking
-    const existingBooking = allRedemptions.find(
-      (r) => r.memberId === currentMember.id && r.deliveryDate === selectedDate && r.status !== 'Cancelled'
+    const existingBooking = reconciledAllRedemptions.find(
+      (r) =>
+        r.orderType !== 'Package Subscription' &&
+        isRedemptionForCurrentMember(r) &&
+        r.deliveryDate === selectedDate &&
+        r.status !== 'Cancelled'
     );
 
     if (existingBooking) {
@@ -1067,7 +1205,8 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
 
   // Submit Advance Multi-Day Batch Redemption
   const handleBatchSubmit = () => {
-    if (!currentMember || !currentMember.activePackage) return;
+    const targetMem = effectiveMember || currentMember;
+    if (!targetMem || !targetMem.activePackage) return;
 
     const targetDays = visibleWorkdays.length > 0 ? visibleWorkdays : upcomingWorkdays;
     const daysCount = targetDays.length;
@@ -1080,19 +1219,25 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
       return;
     }
 
-    if (currentMember.activePackage.remainingMeals < daysCount) {
+    if (targetMem.activePackage.remainingMeals < daysCount) {
       alert(
         language === 'en'
-          ? `You need ${daysCount} meal credits for this week, but currently have ${currentMember.activePackage.remainingMeals}.`
-          : `本次整周排餐需要 ${daysCount} 餐，但您目前剩余 ${currentMember.activePackage.remainingMeals} 餐。`
+          ? `You need ${daysCount} meal credits for this week, but currently have ${targetMem.activePackage.remainingMeals}.`
+          : `本次整周排餐需要 ${daysCount} 餐，但您目前剩余 ${targetMem.activePackage.remainingMeals} 餐。`
       );
       return;
     }
 
     // Check if any date already has max daily quota booked
     const overbookedDay = targetDays.find((dStr) => {
-      const alreadyBooked = allRedemptions
-        .filter((r) => r.memberId === currentMember.id && r.deliveryDate === dStr && r.status !== 'Cancelled')
+      const alreadyBooked = reconciledAllRedemptions
+        .filter(
+          (r) =>
+            r.orderType !== 'Package Subscription' &&
+            isRedemptionForCurrentMember(r) &&
+            r.deliveryDate === dStr &&
+            r.status !== 'Cancelled'
+        )
         .reduce((sum, r) => sum + (r.quantity || 1), 0);
       return alreadyBooked + 1 > maxDailyQuota;
     });
@@ -1107,15 +1252,16 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
     }
 
     const batchOrderNo = generateUniqueOrderNumber('CH');
-    const redemptionsList = targetDays.map((dateStr) => {
+    const redemptionsList = targetDays.map((dateStr, idx) => {
       const mealId = batchSchedule[dateStr] || menuItems[0]?.id;
       const meal = menuItems.find((m) => m.id === mealId) || menuItems[0];
+      const perDayOrderNo = targetDays.length > 1 ? `${batchOrderNo}-D${idx + 1}` : batchOrderNo;
       return {
-        orderNumber: batchOrderNo,
+        orderNumber: perDayOrderNo,
         orderType: 'Meal Plan Redemption' as const,
-        memberId: currentMember.id,
-        memberName: currentMember.name,
-        memberPhone: currentMember.phone,
+        memberId: targetMem.id,
+        memberName: targetMem.name,
+        memberPhone: targetMem.phone,
         deliveryDate: dateStr,
         deliverySlot: 'Lunch (10:00 AM – 2:00 PM)',
         deliveryAddress: currentAddress,
@@ -1139,7 +1285,16 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
       redemptionsList.forEach((r) => onRedeemMeal(r));
     }
 
-    const remainingAfter = Math.max(0, currentMember.activePackage.remainingMeals - daysCount);
+    const nowIso = new Date().toISOString();
+    const optimisticTickets: MealRedemption[] = redemptionsList.map((r) => ({
+      ...r,
+      id: r.orderNumber,
+      status: 'Pending',
+      createdAt: nowIso,
+    }));
+    setLiveSyncedRedemptions((prev) => [...optimisticTickets, ...prev]);
+
+    const remainingAfter = Math.max(0, targetMem.activePackage.remainingMeals - daysCount);
 
     // Pre-build optional batch notification message for CHILL Healthy Kitchen WhatsApp
     const batchKitchenMsg =
@@ -1147,8 +1302,8 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
       `*Member Weekly Batch Schedule Booking*\n` +
       `━━━━━━━━━━━━━━━━━━━\n` +
       `📋 *批次订单号 / Batch Order No:* #${batchOrderNo}\n` +
-      `👤 *会员姓名 / Member Name:* ${currentMember.name}\n` +
-      `📞 *会员电话 / Phone:* ${currentMember.phone}\n` +
+      `👤 *会员姓名 / Member Name:* ${targetMem.name}\n` +
+      `📞 *会员电话 / Phone:* ${targetMem.phone}\n` +
       `📅 *排餐周期 / Scheduled Dates:* ${daysCount} 个工作日 (${targetDays[0]} ~ ${targetDays[targetDays.length - 1]})\n` +
       `⏰ *送餐时段 / Slot:* Lunch (10:00 AM – 2:00 PM)\n` +
       `📍 *配送地址 / Address:* ${currentAddress}, ${currentArea} ${currentPostal}\n` +
@@ -1194,14 +1349,9 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
     setBatchSchedule(updated);
   };
 
-  const memberRedemptions = allRedemptions.filter((r) => {
-    if (!currentMember) return false;
-    if (r.memberId === currentMember.id) return true;
-    const rPhoneClean = (r.memberPhone || '').replace(/\D/g, '');
-    if (memberPhoneClean && rPhoneClean && memberPhoneClean === rPhoneClean) return true;
-    if (r.memberId && memberPhoneClean && r.memberId.replace(/\D/g, '') === memberPhoneClean) return true;
-    return false;
-  });
+  const memberRedemptions = useMemo(() => {
+    return reconciledAllRedemptions.filter((r) => isRedemptionForCurrentMember(r));
+  }, [reconciledAllRedemptions, effectiveMember, currentMember]);
   const selectedMealObj = menuItems.find((m) => m.id === selectedMealId) || menuItems[0];
 
   const targetPhone = siteSettings.whatsappNumber.replace(/\D/g, '') || '0126189919';
@@ -2800,65 +2950,72 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
                               </div>
                             )}
 
-                            <label className="text-xs font-bold text-stone-700 block mb-1 flex items-center justify-between">
+                            <label className="text-xs font-bold text-stone-700 block mb-1.5 flex items-center justify-between">
                               <span className="flex items-center gap-1.5">
                                 <Calendar className="w-3.5 h-3.5 text-emerald-700" />
-                                <span>{language === 'en' ? 'Delivery Date (Monday – Friday Only) *' : '送餐日期 (仅限周一至周五) *'}</span>
+                                <span>{language === 'en' ? 'Redemption Calendar (Mon – Fri Only) *' : '订餐日历 (仅限周一至周五) *'}</span>
                               </span>
-                              <span className="text-[10px] text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full font-bold border border-amber-200">
-                                {language === 'en' ? 'Weekdays Only' : '工作日专送'}
+                              <span className="text-[10px] text-red-700 bg-red-50 px-2 py-0.5 rounded-full font-extrabold border border-red-200">
+                                {language === 'en' ? 'Sat & Sun OFF' : '周六/周日关闭'}
                               </span>
                             </label>
-                            <input
-                              type="date"
-                              required
-                              min={getNextWorkday(1)}
-                              max={!isSpecialCase && effectiveExpiryDate ? effectiveExpiryDate : undefined}
+
+                            <RedemptionCalendarPicker
                               value={selectedDate}
-                              onChange={(e) => handleDateChange(e.target.value)}
-                              className="w-full text-xs px-3.5 py-2.5 rounded-xl border border-stone-200 bg-white focus:ring-2 focus:ring-emerald-600"
+                              onChange={(dStr) => handleDateChange(dStr)}
+                              language={language}
+                              minDate={getNextWorkday(1, siteSettings.disabledDeliveryDates || [])}
+                              maxDate={!isSpecialCase && !isPendingFirstMeal && effectiveExpiryDate ? effectiveExpiryDate : undefined}
+                              disabledDates={siteSettings.disabledDeliveryDates || []}
+                              bookedQtyByDate={bookedQtyByDate}
+                              maxDailyQuota={maxDailyQuota}
+                              defaultExpanded={true}
                             />
 
-                            {/* Quick Workday Selector Buttons */}
-                            <div className="mt-2 space-y-1">
+                            {/* Quick Workday Selector Buttons (Mon-Fri only) */}
+                            <div className="mt-2.5 space-y-1">
                               <span className="text-[10px] text-stone-500 block font-medium">
-                                {language === 'en' ? 'Quick select upcoming workdays:' : '快捷选择即将到来的工作日：'}
+                                {language === 'en'
+                                  ? 'Quick select upcoming Mon–Fri workdays (Sat & Sun turned OFF):'
+                                  : '快捷选择即将到来的周一至周五工作日（周六与周日已关闭）：'}
                               </span>
                               <div className="flex flex-wrap gap-1.5">
-                                {visibleWorkdays.map((wDate) => {
-                                  const isSelected = selectedDate === wDate;
-                                  const isOff = siteSettings.disabledDeliveryDates?.includes(wDate);
-                                  const hol = getMalaysiaHolidayInfo(wDate);
-                                  const dObj = new Date(wDate + 'T00:00:00');
-                                  const dayName = dObj.toLocaleDateString(language === 'en' ? 'en-US' : 'zh-CN', {
-                                    weekday: 'short',
-                                    month: 'numeric',
-                                    day: 'numeric',
-                                  });
+                                {visibleWorkdays
+                                  .filter((wDate) => !isWeekendDateStr(wDate))
+                                  .map((wDate) => {
+                                    const isSelected = selectedDate === wDate;
+                                    const isOff = siteSettings.disabledDeliveryDates?.includes(wDate);
+                                    const hol = getMalaysiaHolidayInfo(wDate);
+                                    const dObj = parseLocalYMD(wDate);
+                                    const dayName = dObj.toLocaleDateString(language === 'en' ? 'en-US' : 'zh-CN', {
+                                      weekday: 'short',
+                                      month: 'numeric',
+                                      day: 'numeric',
+                                    });
 
-                                  return (
-                                    <button
-                                      key={wDate}
-                                      type="button"
-                                      disabled={isOff}
-                                      onClick={() => handleDateChange(wDate)}
-                                      title={
-                                        isOff && hol
-                                          ? `Malaysia Bank Public Holiday: ${hol.nameEn} / ${hol.nameZh} (Delivery Paused)`
-                                          : undefined
-                                      }
-                                      className={`px-2.5 py-1 text-[11px] font-bold rounded-lg border transition-all cursor-pointer ${
-                                        isSelected
-                                          ? 'bg-emerald-700 text-white border-emerald-700 shadow-2xs'
-                                          : isOff
-                                          ? 'bg-red-50 text-red-500 border-red-200 line-through cursor-not-allowed'
-                                          : 'bg-stone-50 hover:bg-emerald-50 text-stone-700 border-stone-200'
-                                      }`}
-                                    >
-                                      {dayName} {isOff && (hol ? `(🇲🇾 ${language === 'en' ? hol.nameEn : hol.nameZh} Off)` : '(Off)')}
-                                    </button>
-                                  );
-                                })}
+                                    return (
+                                      <button
+                                        key={wDate}
+                                        type="button"
+                                        disabled={isOff}
+                                        onClick={() => handleDateChange(wDate)}
+                                        title={
+                                          isOff && hol
+                                            ? `Malaysia Bank Public Holiday: ${hol.nameEn} / ${hol.nameZh} (Delivery Paused)`
+                                            : undefined
+                                        }
+                                        className={`px-2.5 py-1 text-[11px] font-bold rounded-lg border transition-all cursor-pointer ${
+                                          isSelected
+                                            ? 'bg-emerald-700 text-white border-emerald-700 shadow-2xs'
+                                            : isOff
+                                            ? 'bg-red-50 text-red-500 border-red-200 line-through cursor-not-allowed'
+                                            : 'bg-stone-50 hover:bg-emerald-50 text-stone-700 border-stone-200'
+                                        }`}
+                                      >
+                                        {dayName} {isOff && (hol ? `(🇲🇾 ${language === 'en' ? hol.nameEn : hol.nameZh} Off)` : '(Off)')}
+                                      </button>
+                                    );
+                                  })}
                               </div>
 
                               {/* Note if workdays were hidden because they are beyond validity */}
@@ -3475,13 +3632,18 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
                   <>
                     <div className="bg-emerald-50/80 p-4 sm:p-5 rounded-3xl border border-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
                       <div>
-                        <h4 className="font-heading text-sm sm:text-base font-extrabold text-emerald-950 uppercase tracking-wider">
-                          {language === 'en' ? 'Advance Workday Meal Planner' : '一次性选择好所有餐点 (提前排餐)'}
-                        </h4>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h4 className="font-heading text-sm sm:text-base font-extrabold text-emerald-950 uppercase tracking-wider">
+                            {language === 'en' ? 'Advance Workday Meal Planner' : '一次性选择好所有餐点 (提前排餐)'}
+                          </h4>
+                          <span className="px-2 py-0.5 rounded-full bg-red-100 text-red-700 border border-red-200 text-[10px] font-extrabold">
+                            {language === 'en' ? 'Sat & Sun OFF' : '周六/周日关闭停送'}
+                          </span>
+                        </div>
                         <p className="text-xs text-emerald-800 mt-0.5">
                           {language === 'en'
-                            ? `Schedule your upcoming workdays (Mon – Fri 10:00 AM – 2:00 PM) in 1 click.${effectiveExpiryDate ? ` (Valid until: ${effectiveExpiryDate})` : ''}`
-                            : `一次性安排好未来工作日的午餐便当，免除每天重复选餐的繁琐。${effectiveExpiryDate ? `（有效截止日期：${effectiveExpiryDate}）` : ''}`}
+                            ? `Schedule your upcoming workdays (Mon – Fri 10:00 AM – 2:00 PM) in 1 click. Saturdays & Sundays are turned OFF.${effectiveExpiryDate ? ` (Valid until: ${effectiveExpiryDate})` : ''}`
+                            : `一次性安排好未来周一至周五工作日的午餐便当（周六与周日不送餐）。${effectiveExpiryDate ? `（有效截止日期：${effectiveExpiryDate}）` : ''}`}
                         </p>
                       </div>
 
@@ -3495,8 +3657,8 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
                       </button>
                     </div>
 
-                    {/* Workdays Grid (Filtered to dates strictly within validity) */}
-                    {visibleWorkdays.length === 0 ? (
+                    {/* Workdays Grid (Filtered to dates strictly within validity and Mon-Fri only) */}
+                    {visibleWorkdays.filter((d) => !isWeekendDateStr(d)).length === 0 ? (
                       <div className="p-8 text-center bg-white rounded-3xl border border-stone-200 text-stone-500">
                         <Clock className="w-8 h-8 text-stone-300 mx-auto mb-2" />
                         <p className="text-xs font-bold text-stone-700">
@@ -3513,15 +3675,17 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
                     ) : (
                       <>
                         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-3">
-                          {visibleWorkdays.map((dateStr, index) => {
-                            const selectedDishId = batchSchedule[dateStr] || menuItems[0]?.id;
-                            const dish = menuItems.find((m) => m.id === selectedDishId) || menuItems[0];
-                            const dateObj = new Date(dateStr);
-                            const dayName = dateObj.toLocaleDateString(language === 'en' ? 'en-US' : 'zh-CN', {
-                              weekday: 'short',
-                              month: 'short',
-                              day: 'numeric',
-                            });
+                          {visibleWorkdays
+                            .filter((d) => !isWeekendDateStr(d))
+                            .map((dateStr, index) => {
+                              const selectedDishId = batchSchedule[dateStr] || menuItems[0]?.id;
+                              const dish = menuItems.find((m) => m.id === selectedDishId) || menuItems[0];
+                              const dateObj = parseLocalYMD(dateStr);
+                              const dayName = dateObj.toLocaleDateString(language === 'en' ? 'en-US' : 'zh-CN', {
+                                weekday: 'short',
+                                month: 'short',
+                                day: 'numeric',
+                              });
 
                             return (
                               <div
