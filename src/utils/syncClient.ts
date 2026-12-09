@@ -7,6 +7,7 @@ import {
   MealDeletionRefundRecord,
   CartItem,
 } from '../types';
+import { MEAL_ITEMS } from '../data/menuData';
 import { normalizeMalaysianPhone } from './malaysiaPhone';
 import {
   fetchSupabaseSyncKey,
@@ -130,18 +131,10 @@ export function isLegacyDeletedSeedAccount(
   }
 
   if (
-    nameLower === 'marcus tan' ||
-    nameLower === 'marcus' ||
     refUpper === 'CHILL-MARCUS4556' ||
-    member.id === '0123344556'
-  ) {
-    return true;
-  }
-
-  if (
-    nameLower === 'agnes lim' ||
     refUpper === 'CHILL-AGNES9919' ||
-    member.id === '0126189919'
+    member.id === '0123344556' ||
+    (member.id === '0126189919' && !member.registeredAt)
   ) {
     return true;
   }
@@ -169,14 +162,197 @@ export function isLegacyDeletedRedemption(
     id === 'sub-0125698587' ||
     orderNo === 'CH-261007-6834' ||
     memberIdLower === 'mem-uuu-8587' ||
-    memberNameLower === 'uuu' ||
-    memberNameLower === 'marcus tan' ||
-    memberNameLower === 'agnes lim'
+    memberNameLower === 'uuu'
   ) {
     return true;
   }
 
   return false;
+}
+
+/**
+ * Reconciles and restores any customer MealRedemption or Package Subscription orders recorded in
+ * a member's `creditsHistory` or `activePackage` that are missing from the `redemptions` list
+ * (and were not explicitly deleted by Admin in `deletedRedemptionIds`).
+ */
+export function reconcileRedemptionsFromMembers(
+  members: MemberAccount[],
+  redemptions: MealRedemption[],
+  deletedRedemptionIds?: string[],
+  menuItems?: MealItem[]
+): MealRedemption[] {
+  const delRedSet = new Set<string>(
+    (deletedRedemptionIds || []).map((id) => (id || '').trim()).filter(Boolean)
+  );
+  const result = [...(redemptions || [])];
+  const existingIds = new Set<string>();
+  for (const r of result) {
+    if (!r) continue;
+    if (r.id) existingIds.add(r.id.trim());
+    if (r.orderNumber) existingIds.add(r.orderNumber.trim());
+  }
+
+  const catalog = Array.isArray(menuItems) && menuItems.length > 0 ? menuItems : MEAL_ITEMS;
+
+  for (const m of members || []) {
+    if (!m || isLegacyDeletedSeedAccount(m)) continue;
+    const mPhoneNorm = normalizeMalaysianPhone(m.phone || m.memberNumber || m.id || '');
+    const mId = m.id || mPhoneNorm || m.phone;
+
+    // 1. Ensure activePackage signupOrderNo exists in redemptions if not deleted
+    if (m.activePackage && m.activePackage.signupOrderNo) {
+      const pkgOrderNo = m.activePackage.signupOrderNo.trim();
+      if (pkgOrderNo && !delRedSet.has(pkgOrderNo) && !existingIds.has(pkgOrderNo)) {
+        result.push({
+          id: pkgOrderNo,
+          orderNumber: pkgOrderNo,
+          orderType: 'Package Subscription',
+          memberId: mId,
+          memberName: m.name,
+          memberPhone: m.phone || mPhoneNorm,
+          deliveryDate: `${m.activePackage.totalMeals || 20}-Day Plan`,
+          deliverySlot: m.activePackage.deliverySlot || 'Lunch (10:00 AM – 2:00 PM)',
+          deliveryAddress: m.address || '',
+          area: m.area || '',
+          postalCode: m.postalCode || '',
+          mealId: m.activePackage.planId || 'plan-package',
+          mealName: m.activePackage.planName || 'Meal Package',
+          mealNameZh: m.activePackage.planNameZh || m.activePackage.planName || '营养套餐',
+          mealImage:
+            'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=800&q=80',
+          quantity: 1,
+          totalAmount: m.activePackage.price || 0,
+          paymentMethod: 'DuitNow QR',
+          itemsSummary: m.activePackage.planName,
+          status: m.activePackage.adminConfirmed ? 'Confirmed' : 'Pending',
+          dietaryNotes: '',
+          createdAt: m.activePackage.adminConfirmedAt || m.registeredAt || new Date().toISOString(),
+          recipeStandard: 'Standard Chef Recipe',
+          autoReplySent: false,
+          adminConfirmed: Boolean(m.activePackage.adminConfirmed),
+        });
+        existingIds.add(pkgOrderNo);
+      }
+    }
+
+    // 2. Ensure every meal redemption in m.creditsHistory exists in redemptions if not deleted
+    const memberExistingMealReds = result.filter((r) => {
+      if (!r || r.orderType === 'Package Subscription') return false;
+      const rPhoneNorm = normalizeMalaysianPhone(r.memberPhone || r.memberId || '');
+      return (
+        r.memberId === m.id ||
+        (mPhoneNorm && rPhoneNorm && mPhoneNorm === rPhoneNorm)
+      );
+    });
+    const claimedExistingRedIds = new Set<string>();
+
+    // Count how many refund credits exist for this member so refunded redemptions are not recreated
+    const refundedNotes = (m.creditsHistory || [])
+      .filter((c) => c && c.type === 'refund')
+      .map((c) => (c.note || '').toLowerCase());
+
+    const redeemCredits = (m.creditsHistory || [])
+      .filter((c) => c && c.type === 'redeem' && c.note)
+      .slice()
+      .reverse(); // chronological order
+
+    for (const cr of redeemCredits) {
+      const noteStr = cr.note || '';
+      const match = noteStr.match(/^Redeemed\s+(\d+)x\s+(.+?)\s+for\s+(\d{4}-\d{2}-\d{2})/i);
+      if (!match) continue;
+
+      const qty = Number(match[1]) || 1;
+      const rawMealName = match[2].trim();
+      const deliveryDate = match[3].trim();
+
+      const explicitOrderMatch = noteStr.match(/\[#(CH-[A-Z0-9-]+)\]/i);
+      const dateCompact = (cr.date || '2026-12-09').replace(/-/g, '').slice(2);
+      const idDigits = (cr.id || '').replace(/\D/g, '');
+      const suffix4 = idDigits.length >= 4 ? idDigits.slice(-4) : '1001';
+      const derivedOrderNo = explicitOrderMatch
+        ? explicitOrderMatch[1]
+        : `CH-${dateCompact}-${suffix4}`;
+
+      if (delRedSet.has(derivedOrderNo) || (cr.id && delRedSet.has(cr.id))) {
+        continue;
+      }
+
+      // Skip if this specific order number was refunded in creditsHistory
+      if (refundedNotes.some((rn) => rn.includes(derivedOrderNo.toLowerCase()))) {
+        continue;
+      }
+
+      if (existingIds.has(derivedOrderNo)) {
+        claimedExistingRedIds.add(derivedOrderNo);
+        continue;
+      }
+
+      // Check if an unclaimed existing redemption matches this member + deliveryDate + mealName
+      const matchingExisting = memberExistingMealReds.find(
+        (r) =>
+          r.id &&
+          !claimedExistingRedIds.has(r.id) &&
+          r.deliveryDate === deliveryDate &&
+          (r.mealName || '').trim().toLowerCase() === rawMealName.toLowerCase() &&
+          (r.quantity || 1) === qty
+      );
+
+      if (matchingExisting && matchingExisting.id) {
+        claimedExistingRedIds.add(matchingExisting.id);
+        continue;
+      }
+
+      // Reconstruct the missing MealRedemption order for Back Office Kitchen Orders
+      const matchedMeal = catalog.find(
+        (item) =>
+          item.name.trim().toLowerCase() === rawMealName.toLowerCase() ||
+          item.nameZh.trim() === rawMealName
+      );
+      const tsNum = Number(idDigits);
+      const createdIso =
+        tsNum > 1700000000000 && tsNum < 2500000000000
+          ? new Date(tsNum).toISOString()
+          : m.updatedAt || m.registeredAt || new Date().toISOString();
+
+      const restoredRedemption: MealRedemption = {
+        id: derivedOrderNo,
+        orderNumber: derivedOrderNo,
+        orderType: 'Meal Plan Redemption',
+        memberId: mId,
+        memberName: m.name,
+        memberPhone: m.phone || mPhoneNorm,
+        deliveryDate,
+        deliverySlot: m.activePackage?.deliverySlot || 'Lunch (10:00 AM – 2:00 PM)',
+        deliveryAddress: m.address || '',
+        area: m.area || '',
+        postalCode: m.postalCode || '',
+        mealId: matchedMeal?.id || 'prod-1',
+        mealName: matchedMeal?.name || rawMealName,
+        mealNameZh: matchedMeal?.nameZh || rawMealName,
+        mealImage:
+          matchedMeal?.image ||
+          'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=800&q=80',
+        quantity: qty,
+        status: 'Pending',
+        dietaryNotes: '',
+        createdAt: createdIso,
+        recipeStandard: 'Standard Chef Recipe',
+        autoReplySent: false,
+      };
+
+      result.push(restoredRedemption);
+      existingIds.add(derivedOrderNo);
+      memberExistingMealReds.push(restoredRedemption);
+      claimedExistingRedIds.add(derivedOrderNo);
+    }
+  }
+
+  // Sort redemptions newest first by createdAt
+  return result.sort((a, b) => {
+    const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+    const tB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+    return tB - tA;
+  });
 }
 
 /**
@@ -514,7 +690,6 @@ function getSyncEndpoints(): string[] {
 export function mergeSyncPayloads(stores: SyncStorePayload[]): SyncStorePayload | null {
   const validStores = stores.filter((s) => s && typeof s === 'object');
   if (validStores.length === 0) return null;
-  if (validStores.length === 1) return validStores[0];
 
   // Sort by updatedAt ascending so newer store settings win
   validStores.sort((a, b) => {
@@ -523,6 +698,16 @@ export function mergeSyncPayloads(stores: SyncStorePayload[]): SyncStorePayload 
     return tA - tB;
   });
 
+  // Collect any explicitly re-registered/upserted members so old tombstones don't suppress active accounts
+  const activeUpsertedMemberKeys = new Set<string>();
+  for (const s of validStores) {
+    if (s.upsertMember && !isLegacyDeletedSeedAccount(s.upsertMember)) {
+      const k = getMemberCanonicalKey(s.upsertMember);
+      if (k) activeUpsertedMemberKeys.add(k);
+      if (s.upsertMember.id) activeUpsertedMemberKeys.add(s.upsertMember.id.trim().toLowerCase());
+    }
+  }
+
   const combinedDeletedMemberIds = Array.from(
     new Set(
       validStores.flatMap((s) => [
@@ -530,7 +715,13 @@ export function mergeSyncPayloads(stores: SyncStorePayload[]): SyncStorePayload 
         ...(s.deletedMemberId ? [s.deletedMemberId] : []),
       ])
     )
-  );
+  ).filter((id) => {
+    if (!id) return false;
+    const norm = normalizeMalaysianPhone(id);
+    if (activeUpsertedMemberKeys.has(id.trim().toLowerCase())) return false;
+    if (norm && activeUpsertedMemberKeys.has(norm)) return false;
+    return true;
+  });
 
   const combinedDeletedRedemptionIds = Array.from(
     new Set(
@@ -619,6 +810,13 @@ export function mergeSyncPayloads(stores: SyncStorePayload[]): SyncStorePayload 
       .find((s) => Array.isArray(s.menuItems) && s.menuItems.length > 0)?.menuItems ||
     latest.menuItems;
 
+  const reconciledRedemptions = reconcileRedemptionsFromMembers(
+    mergedMembers,
+    Array.from(redemptionMap.values()),
+    combinedDeletedRedemptionIds,
+    mergedMenuItems
+  );
+
   return {
     ...latest,
     siteSettings: mergedSiteSettings,
@@ -626,7 +824,7 @@ export function mergeSyncPayloads(stores: SyncStorePayload[]): SyncStorePayload 
     menuItems: mergedMenuItems,
     members: mergedMembers,
     deletedMemberIds: combinedDeletedMemberIds,
-    redemptions: Array.from(redemptionMap.values()),
+    redemptions: reconciledRedemptions,
     deletedRedemptionIds: combinedDeletedRedemptionIds,
     refundRecords: Array.from(refundMap.values()),
     updatedAt: latest.updatedAt || new Date().toISOString(),

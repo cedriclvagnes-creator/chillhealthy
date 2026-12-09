@@ -18,6 +18,7 @@ import {
   filterOutDeletedRedemptions,
   isLegacyDeletedSeedAccount,
   isLegacyDeletedRedemption,
+  reconcileRedemptionsFromMembers,
   GLOBAL_STORE_SYNC_KEY,
   mergeSyncPayloads,
   SyncStorePayload,
@@ -192,6 +193,13 @@ function loadStoreFromDisk(): ServerStore {
         ? mergeRedemptionsList([], parsed.redemptions, deletedRedemptionIds, deletedMemberIds)
         : [];
 
+      const reconciledRedemptions = reconcileRedemptionsFromMembers(
+        loadedMembers,
+        loadedRedemptions,
+        deletedRedemptionIds,
+        mergedMenu
+      );
+
       const mergedSiteSettings = {
         ...defaults.siteSettings,
         ...(parsed.siteSettings || {}),
@@ -220,9 +228,9 @@ function loadStoreFromDisk(): ServerStore {
             ? parsed.packages
             : defaults.packages,
         menuItems: mergedMenu,
-        members: reconcileMembersWithOrders(loadedMembers, loadedRedemptions, deletedMemberIds),
+        members: reconcileMembersWithOrders(loadedMembers, reconciledRedemptions, deletedMemberIds),
         deletedMemberIds,
-        redemptions: loadedRedemptions,
+        redemptions: reconciledRedemptions,
         deletedRedemptionIds,
         refundRecords: Array.isArray(parsed.refundRecords) ? parsed.refundRecords : [],
         adminCredentials: parsed.adminCredentials || undefined,
@@ -320,6 +328,16 @@ async function hydrateStoreFromFirebaseCloud() {
           merged.redemptions || store.redemptions,
           delMems
         );
+        const nextRedemptions = reconcileRedemptionsFromMembers(
+          nextMembers,
+          filterOutDeletedRedemptions(
+            merged.redemptions || store.redemptions,
+            delReds,
+            delMems
+          ),
+          delReds,
+          merged.menuItems || store.menuItems
+        );
         store = {
           ...store,
           siteSettings: merged.siteSettings || store.siteSettings,
@@ -327,11 +345,7 @@ async function hydrateStoreFromFirebaseCloud() {
           menuItems: merged.menuItems || store.menuItems,
           members: nextMembers,
           deletedMemberIds: delMems,
-          redemptions: filterOutDeletedRedemptions(
-            merged.redemptions || store.redemptions,
-            delReds,
-            delMems
-          ),
+          redemptions: nextRedemptions,
           deletedRedemptionIds: delReds,
           refundRecords: merged.refundRecords || store.refundRecords,
           updatedAt: merged.updatedAt || new Date().toISOString(),
@@ -642,6 +656,12 @@ async function startServer() {
       store.members,
       store.redemptions,
       store.deletedMemberIds
+    );
+    store.redemptions = reconcileRedemptionsFromMembers(
+      store.members,
+      store.redemptions,
+      store.deletedRedemptionIds,
+      store.menuItems
     );
 
     if (Array.isArray(refundRecords)) {

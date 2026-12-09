@@ -64,6 +64,7 @@ import {
   filterOutDeletedMembers,
   filterOutDeletedRedemptions,
   isLegacyDeletedSeedAccount,
+  reconcileRedemptionsFromMembers,
   buildMemberSyncKey,
   upsertMemberKeySyncData,
   fetchMemberKeySyncData,
@@ -715,42 +716,63 @@ export default function App() {
         } catch {}
       }
 
-      if (Array.isArray(payload.redemptions)) {
+      if (Array.isArray(payload.redemptions) || payload.upsertRedemption) {
+        const rawIncomingReds = [
+          ...(Array.isArray(payload.redemptions) ? payload.redemptions : []),
+          ...(payload.upsertRedemption ? [payload.upsertRedemption] : []),
+        ];
         const cleanRedemptions = filterOutDeletedRedemptions(
-          payload.redemptions,
+          rawIncomingReds,
           serverDeletedRedemptionIds,
           serverDeletedIds
         );
         setRedemptions((prevReds) => {
-          const nowMs = Date.now();
-          const recentLocalRedemptions = filterOutDeletedRedemptions(
+          const cleanPrevReds = filterOutDeletedRedemptions(
             prevReds,
             serverDeletedRedemptionIds,
             serverDeletedIds
-          ).filter((r) => {
-            const stamp = (r as any).updatedAt || r.createdAt;
-            if (!stamp) return false;
-            const redTime = new Date(stamp).getTime();
-            return !Number.isNaN(redTime) && nowMs - redTime < 30000;
-          });
+          );
 
           const map = new Map<string, MealRedemption>();
-          for (const r of cleanRedemptions) {
+          // Keep non-deleted existing redemptions and merge incoming server redemptions
+          for (const r of cleanPrevReds) {
             if (r && r.id) map.set(r.id, r);
           }
-          for (const r of recentLocalRedemptions) {
+          for (const r of cleanRedemptions) {
             if (r && r.id) {
               const prev = map.get(r.id);
               map.set(r.id, prev ? mergeSingleRedemption(prev, r) : r);
             }
           }
-          const resolvedReds = Array.from(map.values());
+
+          let activeMembersSnapshot: MemberAccount[] = [];
+          try {
+            const rawSavedMembers = localStorage.getItem('chillhealthy_members');
+            if (rawSavedMembers) {
+              activeMembersSnapshot = JSON.parse(rawSavedMembers);
+            }
+          } catch {}
+          if (Array.isArray(payload.members) && payload.members.length > 0) {
+            activeMembersSnapshot = mergeMembersLists(
+              activeMembersSnapshot,
+              payload.members,
+              null,
+              serverDeletedIds
+            );
+          }
+
+          const resolvedReds = reconcileRedemptionsFromMembers(
+            activeMembersSnapshot,
+            Array.from(map.values()),
+            serverDeletedRedemptionIds
+          );
+
           try {
             localStorage.setItem('chillhealthy_redemptions', JSON.stringify(resolvedReds));
           } catch {}
 
           const serverRedIds = new Set(cleanRedemptions.map((r) => r.id).filter(Boolean));
-          const unsyncedNewRed = recentLocalRedemptions.find((r) => r.id && !serverRedIds.has(r.id));
+          const unsyncedNewRed = resolvedReds.find((r) => r.id && !serverRedIds.has(r.id));
           if (unsyncedNewRed) {
             void pushSyncStore({ upsertRedemption: unsyncedNewRed, redemptions: resolvedReds });
           }
@@ -1339,23 +1361,38 @@ export default function App() {
   // Member Meal Redemption Handler
   const handleRedeemMeal = (redemptionData: Omit<MealRedemption, 'id' | 'createdAt' | 'status'>): boolean => {
     const qty = redemptionData.quantity || 1;
-    if (!currentMember || !currentMember.activePackage || currentMember.activePackage.remainingMeals < qty) {
+    const activeMember =
+      members.find((m) =>
+        doesMemberMatchLoginInput(
+          m,
+          redemptionData.memberPhone ||
+            redemptionData.memberId ||
+            currentMember?.phone ||
+            currentMember?.id ||
+            ''
+        )
+      ) || currentMember;
+
+    if (!activeMember || !activeMember.activePackage || activeMember.activePackage.remainingMeals < qty) {
       return false;
     }
 
     // Restriction: Member is only allowed to redeem up to double the package meal quota per day
     const maxDailyAllowed = getMaxRedeemableMealsPerDay(
-      currentMember.activePackage.planId,
-      currentMember.activePackage.planName,
+      activeMember.activePackage.planId,
+      activeMember.activePackage.planName,
       packages
     );
+    const activeMemberPhoneNorm = normalizeMalaysianPhone(activeMember.phone || activeMember.id || '');
     const existingDateMeals = redemptions
-      .filter(
-        (r) =>
-          r.memberId === currentMember.id &&
-          r.deliveryDate === redemptionData.deliveryDate &&
-          r.status !== 'Cancelled'
-      )
+      .filter((r) => {
+        if (r.orderType === 'Package Subscription' || r.status === 'Cancelled') return false;
+        const rPhoneNorm = normalizeMalaysianPhone(r.memberPhone || r.memberId || '');
+        const isSameMember =
+          r.memberId === activeMember.id ||
+          (activeMemberPhoneNorm && rPhoneNorm && activeMemberPhoneNorm === rPhoneNorm);
+        return isSameMember && r.deliveryDate === redemptionData.deliveryDate;
+      })
       .reduce((sum, r) => sum + (r.quantity || 1), 0);
 
     if (existingDateMeals + qty > maxDailyAllowed) {
@@ -1365,17 +1402,19 @@ export default function App() {
     const suspendedDates = siteSettings.disabledDeliveryDates || [];
 
     // Check if package is expired / burned
-    const expiryInfo = getEffectivePackageExpiry(currentMember.activePackage, suspendedDates);
+    const expiryInfo = getEffectivePackageExpiry(activeMember.activePackage, suspendedDates);
     if (expiryInfo.isActivated && expiryInfo.isExpired) {
       return false;
     }
 
     // Activate package validity on first meal order if not yet activated!
-    const isFirstOrder = !currentMember.activePackage.isActivated || !currentMember.activePackage.firstRedeemedDate;
+    const isFirstOrder = !activeMember.activePackage.isActivated || !activeMember.activePackage.firstRedeemedDate;
     const firstMealDate = redemptionData.deliveryDate || getTodayStr();
     const activatedPkg = isFirstOrder
-      ? activatePackageOnFirstOrder(currentMember.activePackage, firstMealDate, suspendedDates)
-      : currentMember.activePackage;
+      ? activatePackageOnFirstOrder(activeMember.activePackage, firstMealDate, suspendedDates)
+      : activeMember.activePackage;
+
+    const nowIso = new Date().toISOString();
 
     // Create redemption ticket with standardized unique order number
     const orderNo = redemptionData.orderNumber || generateUniqueOrderNumber('CH');
@@ -1383,15 +1422,19 @@ export default function App() {
       ...redemptionData,
       id: orderNo,
       orderNumber: orderNo,
+      memberId: activeMember.id || activeMember.phone,
+      memberName: activeMember.name || redemptionData.memberName,
+      memberPhone: activeMember.phone || redemptionData.memberPhone,
       orderType: redemptionData.orderType || 'Meal Plan Redemption',
       status: 'Pending',
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
       recipeStandard: redemptionData.recipeStandard || 'Standard Chef Recipe',
     };
 
-    // Deduct credits
+    // Deduct credits & stamp updatedAt so cloud sync knows this member record is newer
     const updatedMember: MemberAccount = {
-      ...currentMember,
+      ...activeMember,
+      updatedAt: nowIso,
       activePackage: {
         ...activatedPkg,
         remainingMeals: Math.max(0, activatedPkg.remainingMeals - qty),
@@ -1399,29 +1442,50 @@ export default function App() {
       creditsHistory: [
         {
           id: `cr-${Date.now()}`,
-          date: new Date().toISOString().split('T')[0],
+          date: nowIso.split('T')[0],
           type: 'redeem',
           amount: -qty,
-          note: `Redeemed ${qty}x ${redemptionData.mealName} for ${redemptionData.deliveryDate}${
+          note: `Redeemed ${qty}x ${redemptionData.mealName} for ${redemptionData.deliveryDate} [#${orderNo}]${
             isFirstOrder
               ? ` (First meal order · Package validity activated until ${activatedPkg.expiryDate})`
               : ''
           }`,
         },
-        ...currentMember.creditsHistory,
+        ...(activeMember.creditsHistory || []),
       ],
     };
 
-    const nextMembers = members.map((m) => (m.id === updatedMember.id ? updatedMember : m));
-    const nextRedemptions = [newRedemption, ...redemptions];
+    const matchedInMembers = members.some((m) =>
+      doesMemberMatchLoginInput(m, updatedMember.phone || updatedMember.id)
+    );
+    const nextMembers = matchedInMembers
+      ? members.map((m) =>
+          doesMemberMatchLoginInput(m, updatedMember.phone || updatedMember.id)
+            ? updatedMember
+            : m
+        )
+      : [updatedMember, ...members];
+    const nextRedemptions = [
+      newRedemption,
+      ...redemptions.filter((r) => r.id !== newRedemption.id),
+    ];
+
     setCurrentMember(updatedMember);
     setMembers(nextMembers);
     setRedemptions(nextRedemptions);
+
+    try {
+      localStorage.setItem('chillhealthy_current_member', JSON.stringify(updatedMember));
+      localStorage.setItem('chillhealthy_members', JSON.stringify(nextMembers));
+      localStorage.setItem('chillhealthy_redemptions', JSON.stringify(nextRedemptions));
+    } catch {}
+
     void pushSyncStore({
       upsertMember: updatedMember,
       upsertRedemption: newRedemption,
       members: nextMembers,
       redemptions: nextRedemptions,
+      forceBroadcast: true,
     });
     const mKey = buildMemberSyncKey(updatedMember.phone || updatedMember.id);
     if (mKey) {
@@ -1440,24 +1504,40 @@ export default function App() {
   const handleBatchRedeemMeals = (
     redemptionsList: Array<Omit<MealRedemption, 'id' | 'createdAt' | 'status'>>
   ): boolean => {
-    if (!currentMember || !currentMember.activePackage) return false;
+    const sample = redemptionsList[0];
+    const activeMember =
+      members.find((m) =>
+        doesMemberMatchLoginInput(
+          m,
+          sample?.memberPhone ||
+            sample?.memberId ||
+            currentMember?.phone ||
+            currentMember?.id ||
+            ''
+        )
+      ) || currentMember;
+
+    if (!activeMember || !activeMember.activePackage) return false;
     const totalDeduct = redemptionsList.reduce((sum, r) => sum + (r.quantity || 1), 0);
-    if (currentMember.activePackage.remainingMeals < totalDeduct) return false;
+    if (activeMember.activePackage.remainingMeals < totalDeduct) return false;
 
     // Enforce max daily quota for each date in batch
     const maxDailyAllowed = getMaxRedeemableMealsPerDay(
-      currentMember.activePackage.planId,
-      currentMember.activePackage.planName,
+      activeMember.activePackage.planId,
+      activeMember.activePackage.planName,
       packages
     );
+    const activeMemberPhoneNorm = normalizeMalaysianPhone(activeMember.phone || activeMember.id || '');
     for (const item of redemptionsList) {
       const existingDateMeals = redemptions
-        .filter(
-          (r) =>
-            r.memberId === currentMember.id &&
-            r.deliveryDate === item.deliveryDate &&
-            r.status !== 'Cancelled'
-        )
+        .filter((r) => {
+          if (r.orderType === 'Package Subscription' || r.status === 'Cancelled') return false;
+          const rPhoneNorm = normalizeMalaysianPhone(r.memberPhone || r.memberId || '');
+          const isSameMember =
+            r.memberId === activeMember.id ||
+            (activeMemberPhoneNorm && rPhoneNorm && activeMemberPhoneNorm === rPhoneNorm);
+          return isSameMember && r.deliveryDate === item.deliveryDate;
+        })
         .reduce((sum, r) => sum + (r.quantity || 1), 0);
       if (existingDateMeals + (item.quantity || 1) > maxDailyAllowed) {
         return false;
@@ -1467,66 +1547,100 @@ export default function App() {
     const suspendedDates = siteSettings.disabledDeliveryDates || [];
 
     // Check if package is expired / burned
-    const expiryInfo = getEffectivePackageExpiry(currentMember.activePackage, suspendedDates);
+    const expiryInfo = getEffectivePackageExpiry(activeMember.activePackage, suspendedDates);
     if (expiryInfo.isActivated && expiryInfo.isExpired) {
       return false;
     }
 
     // Activate package validity on first meal order if not yet activated!
-    const isFirstOrder = !currentMember.activePackage.isActivated || !currentMember.activePackage.firstRedeemedDate;
+    const isFirstOrder = !activeMember.activePackage.isActivated || !activeMember.activePackage.firstRedeemedDate;
     const sortedDeliveryDates = redemptionsList
       .map((r) => r.deliveryDate)
       .filter(Boolean)
       .sort();
     const firstMealDate = sortedDeliveryDates[0] || getTodayStr();
     const activatedPkg = isFirstOrder
-      ? activatePackageOnFirstOrder(currentMember.activePackage, firstMealDate, suspendedDates)
-      : currentMember.activePackage;
+      ? activatePackageOnFirstOrder(activeMember.activePackage, firstMealDate, suspendedDates)
+      : activeMember.activePackage;
+
+    const nowIso = new Date().toISOString();
+    const seenOrderNumbers = new Set<string>();
 
     const newTickets: MealRedemption[] = redemptionsList.map((r, i) => {
-      const orderNo = r.orderNumber || generateUniqueOrderNumber('CH');
+      const baseOrderNo = r.orderNumber || generateUniqueOrderNumber('CH');
+      const uniqueOrderNo =
+        redemptionsList.length > 1 && seenOrderNumbers.has(baseOrderNo)
+          ? `${baseOrderNo}-D${i + 1}`
+          : baseOrderNo;
+      seenOrderNumbers.add(baseOrderNo);
+      seenOrderNumbers.add(uniqueOrderNo);
       return {
         ...r,
-        id: orderNo,
-        orderNumber: orderNo,
+        id: uniqueOrderNo,
+        orderNumber: uniqueOrderNo,
+        memberId: activeMember.id || activeMember.phone,
+        memberName: activeMember.name || r.memberName,
+        memberPhone: activeMember.phone || r.memberPhone,
         orderType: r.orderType || 'Meal Plan Redemption',
         status: 'Pending',
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
         recipeStandard: r.recipeStandard || 'Standard Chef Recipe',
       };
     });
 
+    const newCreditEntries: MemberAccount['creditsHistory'] = newTickets.map((ticket, idx) => ({
+      id: `cr-${Date.now()}-${idx}`,
+      date: nowIso.split('T')[0],
+      type: 'redeem' as const,
+      amount: -(ticket.quantity || 1),
+      note: `Redeemed ${ticket.quantity || 1}x ${ticket.mealName} for ${ticket.deliveryDate} [#${ticket.orderNumber}]${
+        isFirstOrder && idx === 0
+          ? ` (First meal order · Package validity activated until ${activatedPkg.expiryDate})`
+          : ''
+      }`,
+    }));
+
     const updatedMember: MemberAccount = {
-      ...currentMember,
+      ...activeMember,
+      updatedAt: nowIso,
       activePackage: {
         ...activatedPkg,
         remainingMeals: Math.max(0, activatedPkg.remainingMeals - totalDeduct),
       },
-      creditsHistory: [
-        {
-          id: `cr-${Date.now()}`,
-          date: new Date().toISOString().split('T')[0],
-          type: 'redeem',
-          amount: -totalDeduct,
-          note: `Batch redeemed ${redemptionsList.length} advance workdays schedule${
-            isFirstOrder
-              ? ` (First meal order · Package validity activated until ${activatedPkg.expiryDate})`
-              : ''
-          }`,
-        },
-        ...currentMember.creditsHistory,
-      ],
+      creditsHistory: [...newCreditEntries, ...(activeMember.creditsHistory || [])],
     };
 
-    const nextMembers = members.map((m) => (m.id === updatedMember.id ? updatedMember : m));
-    const nextRedemptions = [...newTickets, ...redemptions];
+    const matchedInMembers = members.some((m) =>
+      doesMemberMatchLoginInput(m, updatedMember.phone || updatedMember.id)
+    );
+    const nextMembers = matchedInMembers
+      ? members.map((m) =>
+          doesMemberMatchLoginInput(m, updatedMember.phone || updatedMember.id)
+            ? updatedMember
+            : m
+        )
+      : [updatedMember, ...members];
+    const newTicketIds = new Set(newTickets.map((t) => t.id));
+    const nextRedemptions = [
+      ...newTickets,
+      ...redemptions.filter((r) => !newTicketIds.has(r.id)),
+    ];
+
     setCurrentMember(updatedMember);
     setMembers(nextMembers);
     setRedemptions(nextRedemptions);
+
+    try {
+      localStorage.setItem('chillhealthy_current_member', JSON.stringify(updatedMember));
+      localStorage.setItem('chillhealthy_members', JSON.stringify(nextMembers));
+      localStorage.setItem('chillhealthy_redemptions', JSON.stringify(nextRedemptions));
+    } catch {}
+
     void pushSyncStore({
       upsertMember: updatedMember,
       members: nextMembers,
       redemptions: nextRedemptions,
+      forceBroadcast: true,
     });
     const mKey = buildMemberSyncKey(updatedMember.phone || updatedMember.id);
     if (mKey) {

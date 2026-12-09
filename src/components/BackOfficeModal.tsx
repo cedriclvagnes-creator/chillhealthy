@@ -94,6 +94,7 @@ import { normalizeMalaysianPhone } from '../utils/malaysiaPhone';
 import {
   filterOutDeletedMembers,
   filterOutDeletedRedemptions,
+  reconcileRedemptionsFromMembers,
   pushSyncStore,
 } from '../utils/syncClient';
 
@@ -193,6 +194,13 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
       setActiveTab(initialTab);
     }
   }, [initialTab]);
+
+  // Automatically pull latest cloud orders & members when Back Office opens or switches to Kitchen Orders / Members tab
+  useEffect(() => {
+    if (isOpen && (activeTab === 'redemptions' || activeTab === 'members')) {
+      onSynchronizeData?.();
+    }
+  }, [isOpen, activeTab]);
 
   // Kitchen Preparation Orders & Report State
   const [kitchenSearch, setKitchenSearch] = useState('');
@@ -3648,7 +3656,20 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                   TAB 4: KITCHEN PREPARATION & CUSTOMER ORDER REPORT
                   ========================================================= */}
               {activeTab === 'redemptions' && (() => {
-                const filteredRedemptions = redemptions.filter((red) => {
+                let storedDeletedRedIds: string[] = [];
+                try {
+                  const rawDel = localStorage.getItem('chillhealthy_deleted_redemptions');
+                  if (rawDel) storedDeletedRedIds = JSON.parse(rawDel);
+                } catch {}
+
+                const effectiveRedemptions = reconcileRedemptionsFromMembers(
+                  members,
+                  redemptions,
+                  storedDeletedRedIds,
+                  menuItems
+                );
+
+                const filteredRedemptions = effectiveRedemptions.filter((red) => {
                   // Package Subscription does NOT show in redeem meal, but shows in Customer Package Orders & Info
                   if (red.orderType === 'Package Subscription') return false;
 
@@ -3683,7 +3704,13 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                   return matchSearch && matchSlot && matchDate && matchStatus && matchOrderType;
                 });
 
-                const uniqueDates = Array.from(new Set(redemptions.map((r) => r.deliveryDate))).sort();
+                const uniqueDates = Array.from(
+                  new Set(
+                    effectiveRedemptions
+                      .filter((r) => r.orderType !== 'Package Subscription')
+                      .map((r) => r.deliveryDate)
+                  )
+                ).sort();
 
                 const handleExportExcel = () => {
                   try {
