@@ -297,27 +297,48 @@ export function doesMemberMatchLoginInput(member: MemberAccount, rawInput: strin
  * Merges two MemberAccount objects representing the same customer, preserving active packages,
  * credit history, official receipts, addresses, and custom passwords.
  */
+/**
+ * Merges two MemberAccount objects representing the same customer, comparing `updatedAt` timestamps
+ * so newer changes always win while preserving active packages, credit history, official receipts,
+ * addresses, and custom passwords.
+ */
 export function mergeSingleMember(existing: MemberAccount, incoming: MemberAccount): MemberAccount {
+  const existingTime = existing.updatedAt
+    ? new Date(existing.updatedAt).getTime()
+    : existing.registeredAt
+    ? new Date(existing.registeredAt).getTime()
+    : 0;
+  const incomingTime = incoming.updatedAt
+    ? new Date(incoming.updatedAt).getTime()
+    : incoming.registeredAt
+    ? new Date(incoming.registeredAt).getTime()
+    : 0;
+
+  const isIncomingNewerOrEqual =
+    Number.isNaN(existingTime) || (!Number.isNaN(incomingTime) && incomingTime >= existingTime);
+  const primary = isIncomingNewerOrEqual ? incoming : existing;
+  const secondary = isIncomingNewerOrEqual ? existing : incoming;
+
   const mergedCreditsMap = new Map<string, MemberAccount['creditsHistory'][0]>();
-  for (const c of [...(incoming.creditsHistory || []), ...(existing.creditsHistory || [])]) {
+  for (const c of [...(secondary.creditsHistory || []), ...(primary.creditsHistory || [])]) {
     if (c && c.id) {
       mergedCreditsMap.set(c.id, c);
     }
   }
 
   const mergedReceiptsMap = new Map<string, NonNullable<MemberAccount['officialReceipts']>[0]>();
-  for (const r of [...(incoming.officialReceipts || []), ...(existing.officialReceipts || [])]) {
+  for (const r of [...(secondary.officialReceipts || []), ...(primary.officialReceipts || [])]) {
     if (r && (r.id || r.receiptNumber)) {
       mergedReceiptsMap.set(r.id || r.receiptNumber, r);
     }
   }
 
   let resolvedActivePackage =
-    incoming.activePackage !== undefined && incoming.activePackage !== null
-      ? incoming.activePackage
-      : existing.activePackage || null;
+    primary.activePackage !== undefined && primary.activePackage !== null
+      ? primary.activePackage
+      : secondary.activePackage || null;
 
-  if (existing.activePackage && incoming.activePackage) {
+  if (existing.activePackage && incoming.activePackage && primary.activePackage && secondary.activePackage) {
     const isSameOrder =
       (existing.activePackage.signupOrderNo &&
         existing.activePackage.signupOrderNo === incoming.activePackage.signupOrderNo) ||
@@ -325,43 +346,77 @@ export function mergeSingleMember(existing: MemberAccount, incoming: MemberAccou
         existing.activePackage.purchasedDate === incoming.activePackage.purchasedDate);
     if (isSameOrder && (existing.activePackage.adminConfirmed || incoming.activePackage.adminConfirmed)) {
       resolvedActivePackage = {
-        ...existing.activePackage,
-        ...incoming.activePackage,
+        ...secondary.activePackage,
+        ...primary.activePackage,
         adminConfirmed: true,
         adminConfirmedAt:
-          incoming.activePackage.adminConfirmedAt || existing.activePackage.adminConfirmedAt,
+          primary.activePackage.adminConfirmedAt || secondary.activePackage.adminConfirmedAt,
       };
     }
   }
 
   return {
-    ...existing,
-    ...incoming,
-    id: incoming.id || existing.id,
+    ...secondary,
+    ...primary,
+    id: primary.id || secondary.id,
     memberNumber:
-      incoming.memberNumber ||
-      existing.memberNumber ||
-      normalizeMalaysianPhone(incoming.phone || existing.phone),
+      primary.memberNumber ||
+      secondary.memberNumber ||
+      normalizeMalaysianPhone(primary.phone || secondary.phone),
     phone:
-      normalizeMalaysianPhone(incoming.phone || existing.phone) ||
-      incoming.phone ||
-      existing.phone,
+      normalizeMalaysianPhone(primary.phone || secondary.phone) ||
+      primary.phone ||
+      secondary.phone,
     password:
-      incoming.password && incoming.password !== '123456'
-        ? incoming.password
-        : existing.password || incoming.password || '123456',
-    address: incoming.address || existing.address || '',
-    area: incoming.area || existing.area || '',
-    postalCode: incoming.postalCode || existing.postalCode || '',
-    address2: incoming.address2 || existing.address2,
-    area2: incoming.area2 || existing.area2,
-    postalCode2: incoming.postalCode2 || existing.postalCode2,
-    registeredAt: incoming.registeredAt || existing.registeredAt || new Date().toISOString(),
-    updatedAt: incoming.updatedAt || existing.updatedAt || new Date().toISOString(),
+      primary.password && primary.password !== '123456'
+        ? primary.password
+        : secondary.password || primary.password || '123456',
+    address: primary.address || secondary.address || '',
+    area: primary.area || secondary.area || '',
+    postalCode: primary.postalCode || secondary.postalCode || '',
+    address2: primary.address2 || secondary.address2,
+    area2: primary.area2 || secondary.area2,
+    postalCode2: primary.postalCode2 || secondary.postalCode2,
+    registeredAt: secondary.registeredAt || primary.registeredAt || new Date().toISOString(),
+    updatedAt: primary.updatedAt || secondary.updatedAt || new Date().toISOString(),
     activePackage: resolvedActivePackage,
     creditsHistory: Array.from(mergedCreditsMap.values()),
     officialReceipts:
-      mergedReceiptsMap.size > 0 ? Array.from(mergedReceiptsMap.values()) : existing.officialReceipts,
+      mergedReceiptsMap.size > 0 ? Array.from(mergedReceiptsMap.values()) : primary.officialReceipts || secondary.officialReceipts,
+  };
+}
+
+/**
+ * Merges two MealRedemption records with the same ID, preserving newer edits and admin confirmations.
+ */
+export function mergeSingleRedemption(
+  existing: MealRedemption,
+  incoming: MealRedemption
+): MealRedemption {
+  const existingTime = (existing as any).updatedAt
+    ? new Date((existing as any).updatedAt).getTime()
+    : existing.createdAt
+    ? new Date(existing.createdAt).getTime()
+    : 0;
+  const incomingTime = (incoming as any).updatedAt
+    ? new Date((incoming as any).updatedAt).getTime()
+    : incoming.createdAt
+    ? new Date(incoming.createdAt).getTime()
+    : 0;
+
+  const isIncomingNewerOrEqual =
+    Number.isNaN(existingTime) || (!Number.isNaN(incomingTime) && incomingTime >= existingTime);
+  const primary = isIncomingNewerOrEqual ? incoming : existing;
+  const secondary = isIncomingNewerOrEqual ? existing : incoming;
+
+  const adminConfirmed = Boolean(existing.adminConfirmed || incoming.adminConfirmed);
+  const autoReplySent = Boolean(existing.autoReplySent || incoming.autoReplySent);
+
+  return {
+    ...secondary,
+    ...primary,
+    adminConfirmed,
+    autoReplySent,
   };
 }
 
@@ -420,8 +475,13 @@ export function mergeMembersLists(
   return Array.from(map.values());
 }
 
+export const PUBLIC_CLOUD_SYNC_ORIGIN =
+  (import.meta as any).env?.VITE_SYNC_API_ORIGIN ||
+  'https://ais-pre-lwlgwd25g6ejz4gygivff3-947709966494.asia-east1.run.app';
+
 /**
- * Resolves all live and dev sync endpoints so registrations on any device (Shared Live URL ais-pre or Dev URL ais-dev)
+ * Resolves all live and dev sync endpoints so registrations and orders on any device
+ * (Cloudflare Pages, custom domain, Shared Live URL ais-pre, or Dev URL ais-dev)
  * synchronize instantaneously across all environments and devices worldwide.
  */
 function getSyncEndpoints(): string[] {
@@ -433,6 +493,11 @@ function getSyncEndpoints(): string[] {
     } else if (origin.includes('ais-pre-')) {
       endpoints.add(`${origin.replace('ais-pre-', 'ais-dev-')}/api/sync`);
     }
+    if (!origin.includes('ais-pre-lwlgwd25g6ejz4gygivff3-947709966494')) {
+      endpoints.add(`${PUBLIC_CLOUD_SYNC_ORIGIN}/api/sync`);
+    }
+  } else {
+    endpoints.add(`${PUBLIC_CLOUD_SYNC_ORIGIN}/api/sync`);
   }
   return Array.from(endpoints);
 }
@@ -500,7 +565,7 @@ export function mergeSyncPayloads(stores: SyncStorePayload[]): SyncStorePayload 
     for (const r of cleanReds) {
       if (!r || !r.id) continue;
       const prev = redemptionMap.get(r.id);
-      redemptionMap.set(r.id, prev ? { ...prev, ...r } : r);
+      redemptionMap.set(r.id, prev ? mergeSingleRedemption(prev, r) : r);
     }
   }
 
@@ -884,11 +949,20 @@ export function subscribeToRealtimeSync(
     }
   });
 
-  // 3. Connect Express SSE stream
+  // 3. Connect Express SSE stream (with automatic fallback to public cloud sync origin for static hosts)
+  let useRemoteStreamFallback =
+    typeof window !== 'undefined' &&
+    window.location &&
+    !window.location.origin.includes('run.app') &&
+    !window.location.origin.includes('localhost');
+
   const connectSSE = () => {
     if (isDisposed || typeof window === 'undefined' || !('EventSource' in window)) return;
     try {
-      eventSource = new EventSource('/api/sync/stream');
+      const streamUrl = useRemoteStreamFallback
+        ? `${PUBLIC_CLOUD_SYNC_ORIGIN}/api/sync/stream`
+        : '/api/sync/stream';
+      eventSource = new EventSource(streamUrl);
       eventSource.onmessage = (event) => {
         try {
           const parsed = JSON.parse(event.data);
@@ -906,6 +980,9 @@ export function subscribeToRealtimeSync(
           eventSource?.close();
         } catch {}
         eventSource = null;
+        if (!useRemoteStreamFallback) {
+          useRemoteStreamFallback = true;
+        }
         if (!isDisposed) {
           reconnectTimer = setTimeout(connectSSE, 2500);
         }

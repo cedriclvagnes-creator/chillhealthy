@@ -13,6 +13,7 @@ import { normalizeMalaysianPhone } from './src/utils/malaysiaPhone';
 import {
   getMemberCanonicalKey,
   mergeMembersLists,
+  mergeSingleRedemption,
   filterOutDeletedMembers,
   filterOutDeletedRedemptions,
   isLegacyDeletedSeedAccount,
@@ -120,7 +121,7 @@ function mergeRedemptionsList(
   for (const r of cleanIncoming) {
     if (!r || !r.id) continue;
     const prev = map.get(r.id);
-    map.set(r.id, prev ? { ...prev, ...r } : r);
+    map.set(r.id, prev ? mergeSingleRedemption(prev, r) : r);
   }
   return Array.from(map.values());
 }

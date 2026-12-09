@@ -59,6 +59,7 @@ import {
   SyncStorePayload,
   doesMemberMatchLoginInput,
   mergeMembersLists,
+  mergeSingleRedemption,
   getMemberCanonicalKey,
   filterOutDeletedMembers,
   filterOutDeletedRedemptions,
@@ -630,12 +631,13 @@ export default function App() {
         );
 
         setMembers((prev) => {
-          // Keep any brand-new account registered on this device in the last 30 seconds that is not deleted
+          // Keep any brand-new account registered or updated on this device in the last 30 seconds that is not deleted
           const nowMs = Date.now();
           const recentLocalRegistrations = filterOutDeletedMembers(prev, serverDeletedIds).filter(
             (m) => {
-              if (!m.registeredAt) return false;
-              const regTime = new Date(m.registeredAt).getTime();
+              const stamp = m.updatedAt || m.registeredAt;
+              if (!stamp) return false;
+              const regTime = new Date(stamp).getTime();
               return !Number.isNaN(regTime) && nowMs - regTime < 30000;
             }
           );
@@ -719,8 +721,42 @@ export default function App() {
           serverDeletedRedemptionIds,
           serverDeletedIds
         );
-        setRedemptions(cleanRedemptions);
-        localStorage.setItem('chillhealthy_redemptions', JSON.stringify(cleanRedemptions));
+        setRedemptions((prevReds) => {
+          const nowMs = Date.now();
+          const recentLocalRedemptions = filterOutDeletedRedemptions(
+            prevReds,
+            serverDeletedRedemptionIds,
+            serverDeletedIds
+          ).filter((r) => {
+            const stamp = (r as any).updatedAt || r.createdAt;
+            if (!stamp) return false;
+            const redTime = new Date(stamp).getTime();
+            return !Number.isNaN(redTime) && nowMs - redTime < 30000;
+          });
+
+          const map = new Map<string, MealRedemption>();
+          for (const r of cleanRedemptions) {
+            if (r && r.id) map.set(r.id, r);
+          }
+          for (const r of recentLocalRedemptions) {
+            if (r && r.id) {
+              const prev = map.get(r.id);
+              map.set(r.id, prev ? mergeSingleRedemption(prev, r) : r);
+            }
+          }
+          const resolvedReds = Array.from(map.values());
+          try {
+            localStorage.setItem('chillhealthy_redemptions', JSON.stringify(resolvedReds));
+          } catch {}
+
+          const serverRedIds = new Set(cleanRedemptions.map((r) => r.id).filter(Boolean));
+          const unsyncedNewRed = recentLocalRedemptions.find((r) => r.id && !serverRedIds.has(r.id));
+          if (unsyncedNewRed) {
+            void pushSyncStore({ upsertRedemption: unsyncedNewRed, redemptions: resolvedReds });
+          }
+
+          return resolvedReds;
+        });
       }
 
       if (Array.isArray(payload.refundRecords)) {
@@ -1202,55 +1238,53 @@ export default function App() {
       sessionStorage.removeItem('chillhealthy_dismiss_urge_plan');
     } catch {}
 
-    setMembers((prevMembers) => {
-      const existingMember = prevMembers.find((m) => doesMemberMatchLoginInput(m, cleanPhone));
+    const existingMember = members.find((m) => doesMemberMatchLoginInput(m, cleanPhone));
 
-      const newAcct: MemberAccount = {
-        id: existingMember?.id || cleanPhone,
-        memberNumber: cleanPhone, // Member login number same as handphone number
-        name: newMemberData.name || existingMember?.name || 'New Member',
-        email: newMemberData.email || existingMember?.email || `${cleanPhone}@customer.chill-healthy.com`,
-        phone: cleanPhone,
-        password: newMemberData.password || existingMember?.password || '123456', // Default password 123456
-        address: newMemberData.address || existingMember?.address || '',
-        area: newMemberData.area || existingMember?.area || '',
-        postalCode: newMemberData.postalCode || existingMember?.postalCode || '',
-        address2: newMemberData.address2 || existingMember?.address2 || undefined,
-        area2: newMemberData.area2 || existingMember?.area2 || undefined,
-        postalCode2: newMemberData.postalCode2 || existingMember?.postalCode2 || undefined,
-        activeAddressSlot: 1,
-        dietaryPreferences: newMemberData.dietaryPreferences || existingMember?.dietaryPreferences,
-        referralCode: existingMember?.referralCode,
-        referredBy: existingMember?.referredBy,
-        referralsCount: existingMember?.referralsCount || 0,
-        referralBonusMealsEarned: existingMember?.referralBonusMealsEarned || 0,
-        registeredAt: existingMember?.registeredAt || nowIso,
-        updatedAt: nowIso,
-        // 0 meals granted to newly registered customer until customer confirms purchase of any meal plan
-        activePackage: existingMember?.activePackage || null,
-        creditsHistory: existingMember?.creditsHistory?.length ? existingMember.creditsHistory : [],
-        officialReceipts: existingMember?.officialReceipts,
-      };
+    const newAcct: MemberAccount = {
+      id: existingMember?.id || cleanPhone,
+      memberNumber: cleanPhone, // Member login number same as handphone number
+      name: newMemberData.name || existingMember?.name || 'New Member',
+      email: newMemberData.email || existingMember?.email || `${cleanPhone}@customer.chill-healthy.com`,
+      phone: cleanPhone,
+      password: newMemberData.password || existingMember?.password || '123456', // Default password 123456
+      address: newMemberData.address || existingMember?.address || '',
+      area: newMemberData.area || existingMember?.area || '',
+      postalCode: newMemberData.postalCode || existingMember?.postalCode || '',
+      address2: newMemberData.address2 || existingMember?.address2 || undefined,
+      area2: newMemberData.area2 || existingMember?.area2 || undefined,
+      postalCode2: newMemberData.postalCode2 || existingMember?.postalCode2 || undefined,
+      activeAddressSlot: 1,
+      dietaryPreferences: newMemberData.dietaryPreferences || existingMember?.dietaryPreferences,
+      referralCode: existingMember?.referralCode,
+      referredBy: existingMember?.referredBy,
+      referralsCount: existingMember?.referralsCount || 0,
+      referralBonusMealsEarned: existingMember?.referralBonusMealsEarned || 0,
+      registeredAt: existingMember?.registeredAt || nowIso,
+      updatedAt: nowIso,
+      // 0 meals granted to newly registered customer until customer confirms purchase of any meal plan
+      activePackage: existingMember?.activePackage || null,
+      creditsHistory: existingMember?.creditsHistory?.length ? existingMember.creditsHistory : [],
+      officialReceipts: existingMember?.officialReceipts,
+    };
 
-      const nextMembers = mergeMembersLists(prevMembers, [newAcct], newAcct);
-      setCurrentMember(newAcct);
+    const nextMembers = mergeMembersLists(members, [newAcct], newAcct);
+    setMembers(nextMembers);
+    setCurrentMember(newAcct);
 
-      try {
-        localStorage.setItem('chillhealthy_members', JSON.stringify(nextMembers));
-        localStorage.setItem('chillhealthy_current_member', JSON.stringify(newAcct));
-      } catch {}
+    try {
+      localStorage.setItem('chillhealthy_members', JSON.stringify(nextMembers));
+      localStorage.setItem('chillhealthy_current_member', JSON.stringify(newAcct));
+    } catch {}
 
-      void pushSyncStore({
-        upsertMember: newAcct,
-        members: nextMembers,
-        forceBroadcast: true,
-      }).then((serverStore) => {
-        if (serverStore) {
-          applyRemoteSyncPayload(serverStore);
-        }
-      });
-
-      return nextMembers;
+    void upsertMemberKeySyncData(cleanPhone, { member: newAcct });
+    void pushSyncStore({
+      upsertMember: newAcct,
+      members: nextMembers,
+      forceBroadcast: true,
+    }).then((serverStore) => {
+      if (serverStore) {
+        applyRemoteSyncPayload(serverStore);
+      }
     });
   };
 
@@ -1741,58 +1775,67 @@ export default function App() {
     } catch {}
 
     setCurrentMember(updatedOrCreatedMember);
-    setMembers((prev) => {
-      let next = mergeMembersLists(prev, [updatedOrCreatedMember], updatedOrCreatedMember);
+    let nextMembersList = mergeMembersLists(members, [updatedOrCreatedMember], updatedOrCreatedMember);
 
-      // Award +1 Free Meal Credit to the Referrer ONLY if eligible:
-      // New account sign up on RM398 plan and above only!
-      if (isReferralEligibleForFreeMeal && matchedReferrer) {
-        const referrerId = matchedReferrer.id;
-        next = next.map((m) => {
-          if (m.id !== referrerId) return m;
+    // Award +1 Free Meal Credit to the Referrer ONLY if eligible:
+    // New account sign up on RM398 plan and above only!
+    if (isReferralEligibleForFreeMeal && matchedReferrer) {
+      const referrerId = matchedReferrer.id;
+      nextMembersList = nextMembersList.map((m) => {
+        if (m.id !== referrerId) return m;
 
-          const currentPkg = m.activePackage;
-          const updatedPkg = currentPkg
-            ? {
-                ...currentPkg,
-                totalMeals: currentPkg.totalMeals + 1,
-                remainingMeals: currentPkg.remainingMeals + 1,
-              }
-            : {
-                planId: 'referral-bonus-plan',
-                planName: 'Referral Reward Meal Credit',
-                planNameZh: '好友推荐免费餐券',
-                totalMeals: 1,
-                remainingMeals: 1,
-                purchasedDate: new Date().toISOString().split('T')[0],
-                expiryDate: new Date(Date.now() + 60 * 86400000).toISOString().split('T')[0],
-              };
+        const currentPkg = m.activePackage;
+        const updatedPkg = currentPkg
+          ? {
+              ...currentPkg,
+              totalMeals: currentPkg.totalMeals + 1,
+              remainingMeals: currentPkg.remainingMeals + 1,
+            }
+          : {
+              planId: 'referral-bonus-plan',
+              planName: 'Referral Reward Meal Credit',
+              planNameZh: '好友推荐免费餐券',
+              totalMeals: 1,
+              remainingMeals: 1,
+              purchasedDate: new Date().toISOString().split('T')[0],
+              expiryDate: new Date(Date.now() + 60 * 86400000).toISOString().split('T')[0],
+            };
 
-          return {
-            ...m,
-            referralsCount: (m.referralsCount || 0) + 1,
-            referralBonusMealsEarned: (m.referralBonusMealsEarned || 0) + 1,
-            activePackage: updatedPkg,
-            creditsHistory: [
-              {
-                id: `cr-ref-${Date.now()}`,
-                date: new Date().toISOString().split('T')[0],
-                type: 'bonus',
-                amount: 1,
-                note: `🎁 Referral Reward: +1 Free Meal Credit (New member ${customer.name} signed up with ${pkg.title} - RM ${planPrice.toFixed(0)})`,
-              },
-              ...(m.creditsHistory || []),
-            ],
-          };
-        });
-      }
+        return {
+          ...m,
+          updatedAt: new Date().toISOString(),
+          referralsCount: (m.referralsCount || 0) + 1,
+          referralBonusMealsEarned: (m.referralBonusMealsEarned || 0) + 1,
+          activePackage: updatedPkg,
+          creditsHistory: [
+            {
+              id: `cr-ref-${Date.now()}`,
+              date: new Date().toISOString().split('T')[0],
+              type: 'bonus',
+              amount: 1,
+              note: `🎁 Referral Reward: +1 Free Meal Credit (New member ${customer.name} signed up with ${pkg.title} - RM ${planPrice.toFixed(0)})`,
+            },
+            ...(m.creditsHistory || []),
+          ],
+        };
+      });
+    }
 
-      try {
-        localStorage.setItem('chillhealthy_members', JSON.stringify(next));
-        localStorage.setItem('chillhealthy_current_member', JSON.stringify(updatedOrCreatedMember));
-      } catch {}
-      void pushSyncStore({ upsertMember: updatedOrCreatedMember, members: next });
-      return next;
+    setMembers(nextMembersList);
+    try {
+      localStorage.setItem('chillhealthy_members', JSON.stringify(nextMembersList));
+      localStorage.setItem('chillhealthy_current_member', JSON.stringify(updatedOrCreatedMember));
+    } catch {}
+    const pkgMemberKey = buildMemberSyncKey(
+      updatedOrCreatedMember.phone || updatedOrCreatedMember.memberNumber || updatedOrCreatedMember.id
+    );
+    if (pkgMemberKey) {
+      void upsertMemberKeySyncData(pkgMemberKey, { member: updatedOrCreatedMember });
+    }
+    void pushSyncStore({
+      upsertMember: updatedOrCreatedMember,
+      members: nextMembersList,
+      forceBroadcast: true,
     });
   };
 
@@ -1890,45 +1933,58 @@ export default function App() {
   };
 
   const handleUpdateRedemptionStatus = (id: string, newStatus: MealRedemption['status']) => {
-    setRedemptions((prev) => {
-      const next = prev.map((r) => (r.id === id ? { ...r, status: newStatus } : r));
-      try {
-        localStorage.setItem('chillhealthy_redemptions', JSON.stringify(next));
-      } catch {}
-      void pushSyncStore({ redemptions: next });
-      return next;
+    const nowIso = new Date().toISOString();
+    let updatedTarget: MealRedemption | undefined;
+    const next: MealRedemption[] = redemptions.map((r) => {
+      if (r.id === id) {
+        const modified: MealRedemption = { ...r, status: newStatus, ...({ updatedAt: nowIso } as any) };
+        updatedTarget = modified;
+        return modified;
+      }
+      return r;
+    });
+    setRedemptions(next);
+    try {
+      localStorage.setItem('chillhealthy_redemptions', JSON.stringify(next));
+    } catch {}
+    void pushSyncStore({
+      ...(updatedTarget ? { upsertRedemption: updatedTarget } : {}),
+      redemptions: next,
     });
   };
 
   const handleBatchUpdateRedemptionStatus = (ids: string[], newStatus: MealRedemption['status']) => {
     const idSet = new Set(ids);
-    setRedemptions((prev) => {
-      const next = prev.map((r) => (idSet.has(r.id) ? { ...r, status: newStatus } : r));
-      try {
-        localStorage.setItem('chillhealthy_redemptions', JSON.stringify(next));
-      } catch {}
-      void pushSyncStore({ redemptions: next });
-      return next;
-    });
+    const nowIso = new Date().toISOString();
+    const next = redemptions.map((r) =>
+      idSet.has(r.id) ? { ...r, status: newStatus, ...({ updatedAt: nowIso } as any) } : r
+    );
+    setRedemptions(next);
+    try {
+      localStorage.setItem('chillhealthy_redemptions', JSON.stringify(next));
+    } catch {}
+    void pushSyncStore({ redemptions: next });
   };
 
   const handleUpdateRedemptionOrder = (updatedOrder: MealRedemption) => {
-    setRedemptions((prev) => {
-      const next = prev.map((r) => {
-        if (
-          r.id === updatedOrder.id ||
-          (updatedOrder.orderNumber && r.orderNumber === updatedOrder.orderNumber)
-        ) {
-          return updatedOrder;
-        }
-        return r;
-      });
-      try {
-        localStorage.setItem('chillhealthy_redemptions', JSON.stringify(next));
-      } catch {}
-      void pushSyncStore({ redemptions: next });
-      return next;
+    const stampedOrder: MealRedemption = {
+      ...updatedOrder,
+      ...({ updatedAt: new Date().toISOString() } as any),
+    };
+    const next = redemptions.map((r) => {
+      if (
+        r.id === stampedOrder.id ||
+        (stampedOrder.orderNumber && r.orderNumber === stampedOrder.orderNumber)
+      ) {
+        return stampedOrder;
+      }
+      return r;
     });
+    setRedemptions(next);
+    try {
+      localStorage.setItem('chillhealthy_redemptions', JSON.stringify(next));
+    } catch {}
+    void pushSyncStore({ upsertRedemption: stampedOrder, redemptions: next });
   };
 
   const handleUpdateMemberCredits = (memberId: string, deltaMeals: number) => {
@@ -2689,17 +2745,19 @@ export default function App() {
           onOpenMemberPortal={() => setIsMemberPortalOpen(true)}
           onRegisterCustomer={handleRegisterCustomerFromCheckout}
           onOrderPlaced={(orderRecord) => {
-            setRedemptions((prev) => {
-              const updated = [orderRecord, ...prev];
-              try {
-                localStorage.setItem('chillhealthy_redemptions', JSON.stringify(updated));
-              } catch {}
-              void pushSyncStore({
-                upsertRedemption: orderRecord,
-                redemptions: updated,
-                forceBroadcast: true,
-              });
-              return updated;
+            const updated = [orderRecord, ...redemptions];
+            setRedemptions(updated);
+            try {
+              localStorage.setItem('chillhealthy_redemptions', JSON.stringify(updated));
+            } catch {}
+            const orderKey = buildMemberSyncKey(orderRecord.memberPhone || orderRecord.memberId);
+            if (orderKey) {
+              void upsertMemberKeySyncData(orderKey, { redemptions: [orderRecord] });
+            }
+            void pushSyncStore({
+              upsertRedemption: orderRecord,
+              redemptions: updated,
+              forceBroadcast: true,
             });
           }}
         />
