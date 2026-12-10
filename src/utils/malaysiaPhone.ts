@@ -9,22 +9,57 @@
  *   are NOT eligible as mobile/WhatsApp login IDs.
  */
 
-export function normalizeMalaysianPhone(raw: string): string {
-  if (!raw) return '';
-  let digits = raw.replace(/\D/g, '');
+export function normalizeMalaysianPhone(raw: string | number | null | undefined): string {
+  if (raw === null || raw === undefined) return '';
+  const str = String(raw).trim();
+  if (!str) return '';
+  let digits = str.replace(/\D/g, '');
 
   if (digits.startsWith('0060')) {
     digits = '0' + digits.slice(4);
-  } else if (digits.startsWith('60')) {
+  } else if (digits.startsWith('60') && digits.length >= 10) {
     digits = '0' + digits.slice(2);
   } else if (digits.startsWith('0')) {
     // already starts with 0
-  } else if (digits.startsWith('1')) {
-    // e.g. 126189919 -> 0126189919
+  } else if (digits.startsWith('1') && digits.length >= 8) {
+    // e.g. 126086689 -> 0126086689 or 1151205600 -> 01151205600 (leading 0 stripped by numeric formatting)
     digits = '0' + digits;
   }
 
   return digits;
+}
+
+/**
+ * Returns all canonical and legacy lookup variants for a Malaysian phone number
+ * (e.g., "0126086689", "60126086689", "+60126086689", "126086689") so lookup always succeeds
+ * regardless of how an older record was formatted.
+ */
+export function getMalaysianPhoneLookupVariants(raw: string | number | null | undefined): string[] {
+  if (raw === null || raw === undefined) return [];
+  const rawStr = String(raw).trim();
+  if (!rawStr) return [];
+
+  const variants = new Set<string>();
+  const canonical = normalizeMalaysianPhone(rawStr);
+  if (canonical) {
+    variants.add(canonical);
+    if (canonical.startsWith('0')) {
+      const withoutZero = canonical.slice(1);
+      if (withoutZero) {
+        variants.add(`60${withoutZero}`);
+        variants.add(`+60${withoutZero}`);
+        variants.add(withoutZero);
+      }
+    }
+  }
+
+  const rawDigits = rawStr.replace(/\D/g, '');
+  if (rawDigits) {
+    variants.add(rawDigits);
+  }
+  variants.add(rawStr.toLowerCase());
+
+  return Array.from(variants).filter(Boolean);
 }
 
 /**

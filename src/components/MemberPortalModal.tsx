@@ -664,12 +664,12 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
 
     const normInputPhone = normalizeMalaysianPhone(cleanInput);
 
-    // 1. Always fetch the latest authoritative online store (/api/sync + Supabase app_sync_data) so registrations,
-    // package confirmations, password updates, and deletions from any device worldwide are reflected in real time
+    // 1. Always fetch the latest authoritative online store from Firestore (ai-studio-chillhealthy-49dd491c-c06a-4e2d-984a-2093917f8cc6)
+    // and check canonical + variant phone keys so registrations, package confirmations, and password updates from any device are found immediately
     let resolvedMembers: MemberAccount[] = filterOutDeletedMembers([...members]);
     const [serverStore, directMemberKeyData] = await Promise.all([
-      fetchSyncStore(),
-      fetchMemberKeySyncData(normInputPhone || cleanInput),
+      fetchSyncStore(true),
+      fetchMemberKeySyncData(normInputPhone || cleanInput, true),
     ]);
 
     if (directMemberKeyData?.member) {

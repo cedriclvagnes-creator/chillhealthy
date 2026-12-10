@@ -689,7 +689,7 @@ export default function App() {
             if (k) serverMemberByKey.set(k, sm);
           }
 
-          const unsyncedLocalMember = resolved.find((lm) => {
+          const unsyncedLocalMembers = resolved.filter((lm) => {
             const k = getMemberCanonicalKey(lm);
             if (!k) return false;
             const sm = serverMemberByKey.get(k);
@@ -704,21 +704,30 @@ export default function App() {
             return false;
           });
 
-          if (unsyncedLocalMember) {
-            const sig = `${getMemberCanonicalKey(unsyncedLocalMember)}:${unsyncedLocalMember.activePackage?.signupOrderNo || 'none'}:${unsyncedLocalMember.activePackage?.adminConfirmed ? '1' : '0'}`;
+          if (unsyncedLocalMembers.length > 0) {
+            const batchSig = unsyncedLocalMembers
+              .map(
+                (m) =>
+                  `${getMemberCanonicalKey(m)}:${m.activePackage?.signupOrderNo || 'none'}:${
+                    m.activePackage?.adminConfirmed ? '1' : '0'
+                  }`
+              )
+              .sort()
+              .join('|');
             const nowMs = Date.now();
-            const lastAttempt = lastServerHealAttemptByKey.get(sig) || 0;
-            if (nowMs - lastAttempt > 10000) {
-              lastServerHealAttemptByKey.set(sig, nowMs);
-              void fetch('/api/sync', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  upsertMember: unsyncedLocalMember,
-                  members: resolved,
-                  sourceClientId: SYNC_CLIENT_ID,
-                }),
-              }).catch(() => {});
+            const lastAttempt = lastServerHealAttemptByKey.get(batchSig) || 0;
+            if (nowMs - lastAttempt > 15000) {
+              lastServerHealAttemptByKey.set(batchSig, nowMs);
+              for (const um of unsyncedLocalMembers) {
+                const mKey = buildMemberSyncKey(um.phone || um.memberNumber || um.id);
+                if (mKey) {
+                  void upsertMemberKeySyncData(mKey, { member: um });
+                }
+              }
+              void pushSyncStore({
+                upsertMember: unsyncedLocalMembers[0],
+                members: resolved,
+              });
             }
           }
 
@@ -824,7 +833,7 @@ export default function App() {
             localStorage.setItem('chillhealthy_redemptions', JSON.stringify(resolvedReds));
           } catch {}
 
-          // If local redemptions contain a valid non-deleted order not yet in server payload.redemptions, heal /api/sync once
+          // If local redemptions contain a valid non-deleted order not yet in server payload.redemptions, heal Firestore & /api/sync once
           if (Array.isArray(payload.redemptions)) {
             const serverRedIds = new Set(cleanRedemptions.map((r) => r.id).filter(Boolean));
             const unsyncedRed = resolvedReds.find((r) => r && r.id && !serverRedIds.has(r.id));
@@ -832,17 +841,12 @@ export default function App() {
               const sig = `red:${unsyncedRed.id}`;
               const nowMs = Date.now();
               const lastAttempt = lastServerHealAttemptByKey.get(sig) || 0;
-              if (nowMs - lastAttempt > 10000) {
+              if (nowMs - lastAttempt > 15000) {
                 lastServerHealAttemptByKey.set(sig, nowMs);
-                void fetch('/api/sync', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    upsertRedemption: unsyncedRed,
-                    redemptions: resolvedReds,
-                    sourceClientId: SYNC_CLIENT_ID,
-                  }),
-                }).catch(() => {});
+                void pushSyncStore({
+                  upsertRedemption: unsyncedRed,
+                  redemptions: resolvedReds,
+                });
               }
             }
           }
@@ -860,12 +864,84 @@ export default function App() {
     }
   }, []);
 
-  // Subscribe to real-time cross-device & cross-tab updates (Supabase Realtime + SSE + HTTP GET + BroadcastChannel + Visibility)
+  // Subscribe to real-time cross-device & cross-tab updates (Firestore onSnapshot + SSE + BroadcastChannel + Visibility)
   useEffect(() => {
     const unsubscribe = subscribeToRealTimeSync((payload) => {
       applyRemoteSyncPayload(payload);
     });
     return () => unsubscribe();
+  }, [applyRemoteSyncPayload]);
+
+  // One-time automatic localStorage-to-Firestore migration on app load so any pre-deployment accounts
+  // sitting in a browser's localStorage (e.g. 01151205600, 0126086689) are normalized and uploaded to Firestore if missing.
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const remoteStore = await fetchSyncStore(true);
+        if (cancelled) return;
+        if (remoteStore) {
+          applyRemoteSyncPayload(remoteStore);
+        }
+
+        const remoteDelIds = remoteStore?.deletedMemberIds || [];
+        let localStoredMembers: MemberAccount[] = [];
+        try {
+          const rawM = localStorage.getItem('chillhealthy_members');
+          if (rawM) localStoredMembers = JSON.parse(rawM);
+          const rawCur = localStorage.getItem('chillhealthy_current_member');
+          if (rawCur && rawCur !== 'null') {
+            const parsedCur = JSON.parse(rawCur) as MemberAccount;
+            if (parsedCur) localStoredMembers = [...localStoredMembers, parsedCur];
+          }
+        } catch {}
+
+        const validLocal = filterOutDeletedMembers(localStoredMembers, remoteDelIds).map((m) => {
+          const normP =
+            normalizeMalaysianPhone(m.phone || m.memberNumber || m.id || '') ||
+            String(m.phone || '');
+          return {
+            ...m,
+            id: !m.id || normalizeMalaysianPhone(m.id) === normP ? normP : String(m.id),
+            phone: normP,
+            memberNumber: normP,
+          };
+        });
+
+        if (validLocal.length === 0) return;
+
+        const remoteMembers = filterOutDeletedMembers(remoteStore?.members || [], remoteDelIds);
+        const remoteByKey = new Map<string, MemberAccount>();
+        for (const rm of remoteMembers) {
+          const k = getMemberCanonicalKey(rm);
+          if (k) remoteByKey.set(k, rm);
+        }
+
+        const missingInFirestore = validLocal.filter((lm) => {
+          const k = getMemberCanonicalKey(lm);
+          return k && !remoteByKey.has(k);
+        });
+
+        if (missingInFirestore.length > 0) {
+          const mergedAll = mergeMembersLists(remoteMembers, validLocal, null, remoteDelIds);
+          for (const m of missingInFirestore) {
+            const key = buildMemberSyncKey(m.phone || m.memberNumber || m.id);
+            if (key) {
+              void upsertMemberKeySyncData(key, { member: m });
+            }
+          }
+          await pushSyncStore({
+            upsertMember: missingInFirestore[0],
+            members: mergedAll,
+          });
+        }
+      } catch {
+        // ignore migration error
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [applyRemoteSyncPayload]);
 
   // Subscribe to real-time Supabase key-based synchronization (`sync_key` = member phone / member ID)
@@ -2452,7 +2528,11 @@ export default function App() {
     const refundQty = target.quantity || 1;
     const targetMember = members.find((m) => m.id === target.memberId || m.phone === target.memberPhone);
     const balanceBefore = targetMember?.activePackage?.remainingMeals || 0;
-    const balanceAfter = balanceBefore + refundQty;
+    const maxCap =
+      targetMember?.activePackage?.totalMeals
+        ? targetMember.activePackage.totalMeals + (targetMember.referralBonusMealsEarned || 0)
+        : balanceBefore + refundQty;
+    const balanceAfter = Math.min(maxCap, balanceBefore + refundQty);
 
     const deletionTimestamp = new Date().toLocaleString('en-MY', {
       year: 'numeric',
@@ -2493,13 +2573,17 @@ export default function App() {
       if (m.id === target.memberId || m.phone === target.memberPhone) {
         const currentRemaining = m.activePackage?.remainingMeals || 0;
         const totalMeals = m.activePackage?.totalMeals || (currentRemaining + refundQty);
+        const cappedRemaining = Math.min(
+          totalMeals + (m.referralBonusMealsEarned || 0),
+          currentRemaining + refundQty
+        );
         const updated: MemberAccount = {
           ...m,
           updatedAt: nowIso,
           activePackage: m.activePackage
             ? {
                 ...m.activePackage,
-                remainingMeals: currentRemaining + refundQty,
+                remainingMeals: cappedRemaining,
               }
             : {
                 planId: 'restored-quota',

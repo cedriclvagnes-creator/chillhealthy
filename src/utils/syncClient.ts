@@ -8,7 +8,10 @@ import {
   CartItem,
 } from '../types';
 import { MEAL_ITEMS } from '../data/menuData';
-import { normalizeMalaysianPhone } from './malaysiaPhone';
+import {
+  normalizeMalaysianPhone,
+  getMalaysianPhoneLookupVariants,
+} from './malaysiaPhone';
 import {
   fetchSupabaseSyncKey,
   upsertSupabaseSyncKey,
@@ -69,8 +72,8 @@ try {
 /**
  * Normalizes any phone number, member ID, or booking key into a canonical `sync_key` for Supabase `app_sync_data`.
  */
-export function buildMemberSyncKey(rawPhoneOrId: string): string {
-  const clean = (rawPhoneOrId || '').trim();
+export function buildMemberSyncKey(rawPhoneOrId: string | number | null | undefined): string {
+  const clean = String(rawPhoneOrId ?? '').trim();
   if (!clean) return '';
   const norm = normalizeMalaysianPhone(clean);
   if (norm && norm.length >= 9) {
@@ -80,20 +83,45 @@ export function buildMemberSyncKey(rawPhoneOrId: string): string {
 }
 
 /**
+ * Ensures a MemberAccount's phone, memberNumber, and id (if phone-based) are stored strictly as canonical strings starting with '0'.
+ */
+export function normalizeMemberPhoneFields(member: MemberAccount): MemberAccount {
+  const normPhone = normalizeMalaysianPhone(
+    member.phone || member.memberNumber || member.id || ''
+  );
+  if (!normPhone || normPhone.length < 9) {
+    return {
+      ...member,
+      phone: String(member.phone ?? ''),
+      memberNumber: String(member.memberNumber ?? member.phone ?? ''),
+    };
+  }
+  return {
+    ...member,
+    id:
+      !member.id || normalizeMalaysianPhone(member.id) === normPhone
+        ? normPhone
+        : String(member.id),
+    phone: normPhone,
+    memberNumber: normPhone,
+  };
+}
+
+/**
  * Returns a canonical key for deduplicating & merging MemberAccount records across devices.
  * Prioritizes normalized Malaysian handphone number so accounts created with 012-xxx, +6012xxx, or 012xxx unify cleanly.
  */
 export function getMemberCanonicalKey(member: Partial<MemberAccount> | null | undefined): string {
   if (!member) return '';
-  const normPhone = normalizeMalaysianPhone(member.phone || member.memberNumber || '');
+  const normPhone = normalizeMalaysianPhone(member.phone || member.memberNumber || member.id || '');
   if (normPhone && normPhone.length >= 9) {
     return normPhone;
   }
-  const rawDigits = (member.phone || member.memberNumber || '').replace(/\D/g, '');
+  const rawDigits = String(member.phone || member.memberNumber || '').replace(/\D/g, '');
   if (rawDigits.length >= 8) {
     return rawDigits;
   }
-  return (member.id || member.email || '').trim().toLowerCase();
+  return String(member.id || member.email || '').trim().toLowerCase();
 }
 
 /**
@@ -1122,38 +1150,103 @@ export async function upsertMemberKeySyncData(
 }
 
 /**
- * Fetches a specific user/member/cart/booking record by their unique `sync_key`
- * from Firebase Firestore (`app_sync_data/{syncKey}`) and Supabase (`app_sync_data`).
+ * Fetches a specific user/member/cart/booking record by their unique `sync_key` (checking canonical `01...`
+ * as well as `+60` / `60` / stripped-zero variants and `chillhealthy_global_store`) from Firebase Firestore (`app_sync_data/{syncKey}`).
  */
 export async function fetchMemberKeySyncData(
-  rawKey: string
+  rawKey: string,
+  forceFresh = false
 ): Promise<MemberKeySyncPayload | null> {
   const syncKey = buildMemberSyncKey(rawKey);
   if (!syncKey) return null;
 
   const [firebaseRow, supabaseRow] = await Promise.all([
-    fetchFirebaseSyncKey<MemberKeySyncPayload>(syncKey),
+    fetchFirebaseSyncKey<MemberKeySyncPayload>(syncKey, forceFresh),
     isSupabaseConfigured()
       ? fetchSupabaseSyncKey<MemberKeySyncPayload>(syncKey)
       : Promise.resolve(null),
   ]);
 
-  if (firebaseRow?.payload && supabaseRow?.payload) {
-    const fbPayload = firebaseRow.payload;
+  let resolvedFbPayload = firebaseRow?.payload || null;
+
+  // Also check +60 / 60 / stripped-zero variants if canonical key was not found directly
+  if (!resolvedFbPayload?.member) {
+    const variants = getMalaysianPhoneLookupVariants(rawKey).filter((v) => v !== syncKey);
+    for (const variantKey of variants) {
+      const variantRow = await fetchFirebaseSyncKey<MemberKeySyncPayload>(variantKey, forceFresh);
+      if (variantRow?.payload?.member) {
+        resolvedFbPayload = {
+          ...variantRow.payload,
+          syncKey,
+          member: normalizeMemberPhoneFields(variantRow.payload.member),
+        };
+        break;
+      }
+    }
+  }
+
+  // Fallback: check chillhealthy_global_store in Firestore if per-member doc was not yet written
+  if (!resolvedFbPayload?.member) {
+    const globalRow =
+      (!forceFresh ? getCachedFirebaseSyncKey<SyncStorePayload>(GLOBAL_STORE_SYNC_KEY) : null) ||
+      (await fetchFirebaseSyncKey<SyncStorePayload>(GLOBAL_STORE_SYNC_KEY, forceFresh));
+    const globalPayload = globalRow?.payload;
+    if (globalPayload) {
+      const deletedIds = globalPayload.deletedMemberIds || [];
+      const allGlobalMembers = reconcileMembersFromRedemptions(
+        globalPayload.members || [],
+        globalPayload.redemptions || [],
+        deletedIds
+      );
+      const matchedMember = allGlobalMembers.find((m) => doesMemberMatchLoginInput(m, rawKey));
+      if (matchedMember) {
+        const cleanMember = normalizeMemberPhoneFields(matchedMember);
+        const normPhone = normalizeMalaysianPhone(cleanMember.phone);
+        const matchedReds = (globalPayload.redemptions || []).filter(
+          (r) =>
+            r &&
+            (r.memberId === cleanMember.id ||
+              (normPhone &&
+                normalizeMalaysianPhone(r.memberPhone || r.memberId || '') === normPhone))
+        );
+        resolvedFbPayload = {
+          syncKey,
+          member: cleanMember,
+          redemptions: matchedReds,
+          updatedAt: cleanMember.updatedAt || globalPayload.updatedAt || new Date().toISOString(),
+        };
+        // Self-heal canonical per-phone document in Firestore
+        void upsertFirebaseSyncKey<MemberKeySyncPayload>(syncKey, resolvedFbPayload, SYNC_CLIENT_ID);
+      }
+    }
+  }
+
+  if (resolvedFbPayload && supabaseRow?.payload) {
     const sbPayload = supabaseRow.payload;
     return {
       syncKey,
       member:
-        fbPayload.member && sbPayload.member
-          ? mergeSingleMember(sbPayload.member, fbPayload.member)
-          : fbPayload.member || sbPayload.member,
-      cart: fbPayload.cart || sbPayload.cart,
-      redemptions: [...(sbPayload.redemptions || []), ...(fbPayload.redemptions || [])],
-      updatedAt: fbPayload.updatedAt || sbPayload.updatedAt || new Date().toISOString(),
+        resolvedFbPayload.member && sbPayload.member
+          ? normalizeMemberPhoneFields(mergeSingleMember(sbPayload.member, resolvedFbPayload.member))
+          : resolvedFbPayload.member
+          ? normalizeMemberPhoneFields(resolvedFbPayload.member)
+          : sbPayload.member
+          ? normalizeMemberPhoneFields(sbPayload.member)
+          : undefined,
+      cart: resolvedFbPayload.cart || sbPayload.cart,
+      redemptions: [...(sbPayload.redemptions || []), ...(resolvedFbPayload.redemptions || [])],
+      updatedAt: resolvedFbPayload.updatedAt || sbPayload.updatedAt || new Date().toISOString(),
     };
   }
 
-  return firebaseRow?.payload || supabaseRow?.payload || null;
+  if (resolvedFbPayload?.member) {
+    resolvedFbPayload = {
+      ...resolvedFbPayload,
+      member: normalizeMemberPhoneFields(resolvedFbPayload.member),
+    };
+  }
+
+  return resolvedFbPayload || supabaseRow?.payload || null;
 }
 
 /**
@@ -1209,8 +1302,17 @@ export function subscribeToMemberKeySync(
  */
 export async function pushSyncToServer(payload: SyncStorePayload): Promise<SyncStorePayload | null> {
   const nowIso = new Date().toISOString();
+  const normalizedUpsertMember = payload.upsertMember
+    ? normalizeMemberPhoneFields(payload.upsertMember)
+    : undefined;
+  const normalizedMembers = Array.isArray(payload.members)
+    ? payload.members.map((m) => normalizeMemberPhoneFields(m))
+    : undefined;
+
   const stampedPayload: SyncStorePayload = {
     ...payload,
+    ...(normalizedUpsertMember ? { upsertMember: normalizedUpsertMember } : {}),
+    ...(normalizedMembers ? { members: normalizedMembers } : {}),
     updatedAt: nowIso,
   };
 
@@ -1249,11 +1351,13 @@ export async function pushSyncToServer(payload: SyncStorePayload): Promise<SyncS
     }
   }
 
-  // 3. Persist & broadcast immediately via backend endpoints (/api/sync) so all connected devices receive updates in real time
+  // 3. Persist & broadcast immediately via backend endpoints (/api/sync) with skipFirebasePush: true
+  // so the browser client performs the single authoritative write to Firestore ai-studio-chillhealthy-49dd491c-c06a-4e2d-984a-2093917f8cc6
   const endpoints = getSyncEndpoints();
   const bodyStr = JSON.stringify({
     ...stampedPayload,
     sourceClientId: SYNC_CLIENT_ID,
+    skipFirebasePush: true,
   });
 
   const postToEndpoint = async (url: string, attempt = 1): Promise<SyncStorePayload | null> => {
@@ -1296,78 +1400,69 @@ export async function pushSyncToServer(payload: SyncStorePayload): Promise<SyncS
   ];
   const authoritativeStore = mergeSyncPayloads(storesToMerge) || stampedPayload;
 
-  // 4. Mirror to Firebase Firestore & Supabase directly from the browser when /api/sync is unreachable (e.g. chill-healthy.com on Cloudflare Pages)
-  // or when QR photo settings are updated. When /api/sync succeeds, server.ts writes the merged store to Firestore once with sourceClientId.
-  const serverHandledSync = validEndpointStores.length > 0;
-  if (
-    !serverHandledSync ||
-    stampedPayload.clearPaymentQr ||
-    (stampedPayload.siteSettings && stampedPayload.siteSettings.paymentQrUrl !== undefined)
-  ) {
-    void (async () => {
-      try {
-        if (
-          stampedPayload.clearPaymentQr ||
-          (stampedPayload.siteSettings &&
-            stampedPayload.siteSettings.paymentQrUrl !== undefined)
-        ) {
-          const nextQr = stampedPayload.clearPaymentQr
-            ? ''
-            : stampedPayload.siteSettings?.paymentQrUrl === '/duitnow-qr-chillhealthy.svg'
-            ? ''
-            : stampedPayload.siteSettings?.paymentQrUrl || '';
-          await upsertFirebaseSyncKey(
-            FIREBASE_QR_SYNC_KEY,
-            {
-              paymentQrUrl: nextQr,
-              paymentQrMargin: stampedPayload.siteSettings?.paymentQrMargin ?? 4,
-              paymentQrScale: stampedPayload.siteSettings?.paymentQrScale ?? 100,
-              updatedAt: nowIso,
-            },
-            SYNC_CLIENT_ID
-          );
-        }
-
-        if (!serverHandledSync) {
-          let baseGlobal = cachedGlobal;
-          if (!baseGlobal) {
-            const existingRow = await fetchFirebaseSyncKey<SyncStorePayload>(GLOBAL_STORE_SYNC_KEY);
-            baseGlobal = existingRow?.payload || null;
-          }
-          const finalMerged =
-            mergeSyncPayloads([
-              ...(baseGlobal ? [baseGlobal] : []),
-              authoritativeStore,
-              stampedPayload,
-            ]) || authoritativeStore;
-
-          const compactForGlobalDoc: SyncStorePayload = {
-            ...finalMerged,
-            ...(finalMerged.siteSettings
-              ? {
-                  siteSettings: {
-                    ...finalMerged.siteSettings,
-                    paymentQrUrl:
-                      finalMerged.siteSettings.paymentQrUrl &&
-                      finalMerged.siteSettings.paymentQrUrl.length > 120000
-                        ? '__FIREBASE_QR_DOC__'
-                        : finalMerged.siteSettings.paymentQrUrl,
-                  },
-                }
-              : {}),
-          };
-
-          await upsertFirebaseSyncKey<SyncStorePayload>(
-            GLOBAL_STORE_SYNC_KEY,
-            compactForGlobalDoc,
-            SYNC_CLIENT_ID
-          );
-        }
-      } catch {
-        // ignore background Firebase write error
+  // 4. Always write the merged store directly to Firebase Firestore (ai-studio-chillhealthy-49dd491c-c06a-4e2d-984a-2093917f8cc6)
+  // so changes on chill-healthy.com, ais-pre, and ais-dev always synchronize across all devices in real time.
+  void (async () => {
+    try {
+      if (
+        stampedPayload.clearPaymentQr ||
+        (stampedPayload.siteSettings &&
+          stampedPayload.siteSettings.paymentQrUrl !== undefined)
+      ) {
+        const nextQr = stampedPayload.clearPaymentQr
+          ? ''
+          : stampedPayload.siteSettings?.paymentQrUrl === '/duitnow-qr-chillhealthy.svg'
+          ? ''
+          : stampedPayload.siteSettings?.paymentQrUrl || '';
+        await upsertFirebaseSyncKey(
+          FIREBASE_QR_SYNC_KEY,
+          {
+            paymentQrUrl: nextQr,
+            paymentQrMargin: stampedPayload.siteSettings?.paymentQrMargin ?? 4,
+            paymentQrScale: stampedPayload.siteSettings?.paymentQrScale ?? 100,
+            updatedAt: nowIso,
+          },
+          SYNC_CLIENT_ID
+        );
       }
-    })();
-  }
+
+      let baseGlobal = cachedGlobal;
+      if (!baseGlobal) {
+        const existingRow = await fetchFirebaseSyncKey<SyncStorePayload>(GLOBAL_STORE_SYNC_KEY);
+        baseGlobal = existingRow?.payload || null;
+      }
+      const finalMerged =
+        mergeSyncPayloads([
+          ...(baseGlobal ? [baseGlobal] : []),
+          authoritativeStore,
+          stampedPayload,
+        ]) || authoritativeStore;
+
+      const compactForGlobalDoc: SyncStorePayload = {
+        ...finalMerged,
+        ...(finalMerged.siteSettings
+          ? {
+              siteSettings: {
+                ...finalMerged.siteSettings,
+                paymentQrUrl:
+                  finalMerged.siteSettings.paymentQrUrl &&
+                  finalMerged.siteSettings.paymentQrUrl.length > 120000
+                    ? '__FIREBASE_QR_DOC__'
+                    : finalMerged.siteSettings.paymentQrUrl,
+              },
+            }
+          : {}),
+      };
+
+      await upsertFirebaseSyncKey<SyncStorePayload>(
+        GLOBAL_STORE_SYNC_KEY,
+        compactForGlobalDoc,
+        SYNC_CLIENT_ID
+      );
+    } catch {
+      // ignore background Firebase write error
+    }
+  })();
 
   if (isSupabaseConfigured()) {
     void upsertSupabaseSyncKey<SyncStorePayload>(GLOBAL_STORE_SYNC_KEY, authoritativeStore).catch(
@@ -1379,10 +1474,10 @@ export async function pushSyncToServer(payload: SyncStorePayload): Promise<SyncS
 }
 
 /**
- * Fetch the latest authoritative store from Firebase Firestore (`app_sync_data`),
+ * Fetch the latest authoritative store from Firebase Firestore (`app_sync_data` in `ai-studio-chillhealthy-49dd491c-c06a-4e2d-984a-2093917f8cc6`),
  * Supabase (`app_sync_data`), and the Express server.
  */
-export async function fetchSyncFromServer(includeCloudDocs = false): Promise<SyncStorePayload | null> {
+export async function fetchSyncFromServer(includeCloudDocs = true): Promise<SyncStorePayload | null> {
   const endpoints = getSyncEndpoints();
   const ts = Date.now();
 

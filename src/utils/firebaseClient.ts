@@ -261,7 +261,8 @@ export function getCachedFirebaseSyncKey<T = any>(
  * Fetches a single synchronized record from Firestore `/app_sync_data/{syncKey}` with read cooldown.
  */
 export async function fetchFirebaseSyncKey<T = any>(
-  rawSyncKey: string
+  rawSyncKey: string,
+  forceFresh = false
 ): Promise<{ syncKey: string; payload: T; updatedAt: string; sourceClientId: string } | null> {
   const syncKey = sanitizeSyncKey(rawSyncKey);
   if (!syncKey) return null;
@@ -272,7 +273,8 @@ export async function fetchFirebaseSyncKey<T = any>(
   }
 
   const now = Date.now();
-  if (cached && now - cached.fetchedAt < MIN_FETCH_COOLDOWN_MS) {
+  // Only return from cooldown cache if forceFresh is false AND we actually have a non-null cached record
+  if (!forceFresh && cached && cached.record !== null && now - cached.fetchedAt < MIN_FETCH_COOLDOWN_MS) {
     return (cached.record as any) || null;
   }
 
