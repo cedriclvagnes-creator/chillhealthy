@@ -1430,7 +1430,6 @@ export default function App() {
       localStorage.setItem('chillhealthy_current_member', JSON.stringify(newAcct));
     } catch {}
 
-    void upsertMemberKeySyncData(cleanPhone, { member: newAcct });
     void pushSyncStore({
       upsertMember: newAcct,
       members: nextMembers,
@@ -1638,17 +1637,6 @@ export default function App() {
       redemptions: nextRedemptions,
       forceBroadcast: true,
     });
-    const mKey = buildMemberSyncKey(updatedMember.phone || updatedMember.id);
-    if (mKey) {
-      void upsertMemberKeySyncData(mKey, {
-        member: updatedMember,
-        redemptions: nextRedemptions.filter(
-          (r) =>
-            r.memberId === updatedMember.id ||
-            normalizeMalaysianPhone(r.memberPhone || '') === normalizeMalaysianPhone(updatedMember.phone)
-        ),
-      });
-    }
     return true;
   };
 
@@ -1796,17 +1784,6 @@ export default function App() {
       redemptions: nextRedemptions,
       forceBroadcast: true,
     });
-    const mKey = buildMemberSyncKey(updatedMember.phone || updatedMember.id);
-    if (mKey) {
-      void upsertMemberKeySyncData(mKey, {
-        member: updatedMember,
-        redemptions: nextRedemptions.filter(
-          (r) =>
-            r.memberId === updatedMember.id ||
-            normalizeMalaysianPhone(r.memberPhone || '') === normalizeMalaysianPhone(updatedMember.phone)
-        ),
-      });
-    }
     return true;
   };
 
@@ -2100,17 +2077,6 @@ export default function App() {
       localStorage.setItem('chillhealthy_current_member', JSON.stringify(updatedOrCreatedMember));
       localStorage.setItem('chillhealthy_redemptions', JSON.stringify(reconciledPkgRedemptions));
     } catch {}
-    const pkgMemberKey = buildMemberSyncKey(
-      updatedOrCreatedMember.phone || updatedOrCreatedMember.memberNumber || updatedOrCreatedMember.id
-    );
-    if (pkgMemberKey) {
-      void upsertMemberKeySyncData(pkgMemberKey, {
-        member: updatedOrCreatedMember,
-        redemptions: reconciledPkgRedemptions.filter(
-          (r) => normalizeMalaysianPhone(r.memberPhone || '') === normCustomerPhone
-        ),
-      });
-    }
     const matchingPkgOrder = reconciledPkgRedemptions.find(
       (r) =>
         r.orderType === 'Package Subscription' &&
@@ -2358,9 +2324,6 @@ export default function App() {
       } catch {}
     }
 
-    if (cleanUpdatedPhone) {
-      void upsertMemberKeySyncData(cleanUpdatedPhone, { member: resolvedMember });
-    }
     void pushSyncStore({
       upsertMember: resolvedMember,
       members: nextMembers,
@@ -2520,14 +2483,19 @@ export default function App() {
       operator: 'Owner Admin (#admin)',
     };
 
+    const nowIso = new Date().toISOString();
+    let refundedMember: MemberAccount | undefined;
     const nextRefunds = [newRecord, ...refundRecords];
-    const nextRedemptions = redemptions.filter((r) => r.id !== redemptionId);
+    const nextRedemptions = redemptions.filter(
+      (r) => r.id !== redemptionId && (!target.orderNumber || r.orderNumber !== target.orderNumber)
+    );
     const nextMembers = members.map((m) => {
       if (m.id === target.memberId || m.phone === target.memberPhone) {
         const currentRemaining = m.activePackage?.remainingMeals || 0;
         const totalMeals = m.activePackage?.totalMeals || (currentRemaining + refundQty);
         const updated: MemberAccount = {
           ...m,
+          updatedAt: nowIso,
           activePackage: m.activePackage
             ? {
                 ...m.activePackage,
@@ -2539,13 +2507,13 @@ export default function App() {
                 planNameZh: '已返还餐券配额',
                 totalMeals: totalMeals,
                 remainingMeals: refundQty,
-                purchasedDate: new Date().toISOString().split('T')[0],
+                purchasedDate: nowIso.split('T')[0],
                 expiryDate: new Date(Date.now() + 60 * 86400000).toISOString().split('T')[0],
               },
           creditsHistory: [
             {
               id: `cr-refund-${Date.now()}`,
-              date: new Date().toISOString().split('T')[0],
+              date: nowIso.split('T')[0],
               type: 'refund' as const,
               amount: refundQty,
               note: `Quota Refund: Order #${target.id} (${target.mealName} for ${target.deliveryDate}) cancelled. +${refundQty} meal restored to package balance (New balance: ${balanceAfter} meals).`,
@@ -2554,6 +2522,7 @@ export default function App() {
           ],
         };
 
+        refundedMember = updated;
         if (currentMember?.id === m.id) {
           setCurrentMember(updated);
           try {
@@ -2573,11 +2542,17 @@ export default function App() {
       localStorage.setItem('chillhealthy_redemptions', JSON.stringify(nextRedemptions));
       localStorage.setItem('chillhealthy_members', JSON.stringify(nextMembers));
     } catch {}
+    const deletedIds = Array.from(
+      new Set([redemptionId, target.id, target.orderNumber].filter(Boolean) as string[])
+    );
     void pushSyncStore({
+      ...(refundedMember ? { upsertMember: refundedMember } : {}),
       refundRecords: nextRefunds,
       redemptions: nextRedemptions,
       members: nextMembers,
       deletedRedemptionId: redemptionId,
+      deletedRedemptionIds: deletedIds,
+      forceBroadcast: true,
     });
 
     return true;

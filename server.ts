@@ -201,7 +201,12 @@ function loadStoreFromDisk(): ServerStore {
   return getDefaultStore();
 }
 
-function saveStoreToDisk(storeToSave: ServerStore, skipFirebasePush = false) {
+function saveStoreToDisk(
+  storeToSave: ServerStore,
+  skipFirebasePush = false,
+  sourceClientId = 'server_node',
+  syncQrDoc = false
+) {
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -214,6 +219,7 @@ function saveStoreToDisk(storeToSave: ServerStore, skipFirebasePush = false) {
   if (!skipFirebasePush) {
     void (async () => {
       try {
+        const originId = sourceClientId || 'server_node';
         const compactForFirebase: SyncStorePayload = {
           ...storeToSave,
           siteSettings: {
@@ -225,8 +231,8 @@ function saveStoreToDisk(storeToSave: ServerStore, skipFirebasePush = false) {
                 : storeToSave.siteSettings.paymentQrUrl,
           },
         };
-        await upsertFirebaseSyncKey(GLOBAL_STORE_SYNC_KEY, compactForFirebase, 'server_node');
-        if (storeToSave.siteSettings.paymentQrUrl !== undefined) {
+        await upsertFirebaseSyncKey(GLOBAL_STORE_SYNC_KEY, compactForFirebase, originId);
+        if (syncQrDoc && storeToSave.siteSettings.paymentQrUrl !== undefined) {
           await upsertFirebaseSyncKey(
             FIREBASE_QR_SYNC_KEY,
             {
@@ -235,7 +241,7 @@ function saveStoreToDisk(storeToSave: ServerStore, skipFirebasePush = false) {
               paymentQrScale: storeToSave.siteSettings.paymentQrScale ?? 100,
               updatedAt: storeToSave.updatedAt,
             },
-            'server_node'
+            originId
           );
         }
       } catch (err) {
@@ -307,14 +313,14 @@ async function hydrateStoreFromFirebaseCloud() {
           refundRecords: merged.refundRecords || store.refundRecords,
           updatedAt: merged.updatedAt || new Date().toISOString(),
         };
-        saveStoreToDisk(store, false);
+        saveStoreToDisk(store, false, 'server_node', true);
         broadcastSyncEvent('firebase_cloud');
         return;
       }
     }
 
     // Seed Firebase Firestore with current authoritative server store on initial setup
-    saveStoreToDisk(store, false);
+    saveStoreToDisk(store, false, 'server_node', true);
   } catch (err) {
     console.warn('[Server Firebase Sync] Initial cloud hydration warning:', err);
   }
@@ -441,6 +447,7 @@ async function startServer() {
       adminCredentials,
       deletedMemberId,
       deletedRedemptionId,
+      deletedRedemptionIds,
       sourceClientId,
     } = body;
 
@@ -578,12 +585,21 @@ async function startServer() {
       changed = true;
     }
 
-    if (deletedRedemptionId) {
+    const delRedIds = Array.from(
+      new Set(
+        [
+          ...(deletedRedemptionId ? [deletedRedemptionId] : []),
+          ...(Array.isArray(deletedRedemptionIds) ? deletedRedemptionIds : []),
+        ].filter(Boolean) as string[]
+      )
+    );
+    if (delRedIds.length > 0) {
       store.deletedRedemptionIds = Array.from(
-        new Set([...(store.deletedRedemptionIds || []), deletedRedemptionId])
+        new Set([...(store.deletedRedemptionIds || []), ...delRedIds])
       );
+      const delSet = new Set(delRedIds);
       store.redemptions = store.redemptions.filter(
-        (r) => r.id !== deletedRedemptionId && r.orderNumber !== deletedRedemptionId
+        (r) => !delSet.has(r.id) && (!r.orderNumber || !delSet.has(r.orderNumber))
       );
       changed = true;
     }
@@ -638,7 +654,12 @@ async function startServer() {
     if (changed || body.forceBroadcast) {
       store.updatedAt = new Date().toISOString();
       store.hasCustomUpdates = true;
-      saveStoreToDisk(store);
+      saveStoreToDisk(
+        store,
+        Boolean(body.skipFirebasePush),
+        sourceClientId || 'server_node',
+        Boolean(siteSettings || body.clearPaymentQr)
+      );
       broadcastSyncEvent(sourceClientId);
     }
 

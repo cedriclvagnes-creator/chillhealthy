@@ -246,6 +246,18 @@ function withFirestoreTimeout<T>(promise: Promise<T>, timeoutMs = 1200): Promise
 }
 
 /**
+ * Returns the in-memory cached record for a syncKey (populated by onSnapshot or previous reads) without performing any Firestore network read.
+ */
+export function getCachedFirebaseSyncKey<T = any>(
+  rawSyncKey: string
+): { syncKey: string; payload: T; updatedAt: string; sourceClientId: string } | null {
+  const syncKey = sanitizeSyncKey(rawSyncKey);
+  if (!syncKey) return null;
+  const cached = lastFetchedCacheByKey.get(syncKey);
+  return (cached?.record as any) || null;
+}
+
+/**
  * Fetches a single synchronized record from Firestore `/app_sync_data/{syncKey}` with quota circuit-breaking and read cooldown.
  */
 export async function fetchFirebaseSyncKey<T = any>(

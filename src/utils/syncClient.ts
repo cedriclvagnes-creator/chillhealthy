@@ -18,6 +18,7 @@ import {
 } from './supabaseClient';
 import {
   fetchFirebaseSyncKey,
+  getCachedFirebaseSyncKey,
   upsertFirebaseSyncKey,
   subscribeFirebaseSyncKey,
   FIREBASE_QR_SYNC_KEY,
@@ -1051,10 +1052,12 @@ export async function upsertMemberKeySyncData(
 
   const nowIso = new Date().toISOString();
 
-  // Fetch existing record from Firebase Firestore and Supabase (if configured) to merge cleanly
+  // Use in-memory cached record when partialData.member is already provided to avoid an extra Firestore read before every write
   const [firebaseRow, supabaseRow] = await Promise.all([
-    fetchFirebaseSyncKey<MemberKeySyncPayload>(syncKey),
-    isSupabaseConfigured()
+    partialData.member
+      ? Promise.resolve(getCachedFirebaseSyncKey<MemberKeySyncPayload>(syncKey))
+      : fetchFirebaseSyncKey<MemberKeySyncPayload>(syncKey),
+    isSupabaseConfigured() && !partialData.member
       ? fetchSupabaseSyncKey<MemberKeySyncPayload>(syncKey)
       : Promise.resolve(null),
   ]);
@@ -1215,14 +1218,23 @@ export async function pushSyncToServer(payload: SyncStorePayload): Promise<SyncS
 
   // 2. If a specific member is upserted, also upsert their individual `sync_key` row in Firebase & Supabase
   if (stampedPayload.upsertMember) {
+    const upsertedM = stampedPayload.upsertMember;
     const memberKey = buildMemberSyncKey(
-      stampedPayload.upsertMember.phone ||
-        stampedPayload.upsertMember.memberNumber ||
-        stampedPayload.upsertMember.id
+      upsertedM.phone || upsertedM.memberNumber || upsertedM.id
     );
     if (memberKey) {
+      const normMPhone = normalizeMalaysianPhone(upsertedM.phone || upsertedM.id || '');
+      const memberRedemptions = Array.isArray(stampedPayload.redemptions)
+        ? stampedPayload.redemptions.filter(
+            (r) =>
+              r.memberId === upsertedM.id ||
+              (normMPhone &&
+                normalizeMalaysianPhone(r.memberPhone || r.memberId || '') === normMPhone)
+          )
+        : undefined;
       void upsertMemberKeySyncData(memberKey, {
-        member: stampedPayload.upsertMember,
+        member: upsertedM,
+        ...(memberRedemptions ? { redemptions: memberRedemptions } : {}),
       });
     }
   }
@@ -1268,56 +1280,66 @@ export async function pushSyncToServer(payload: SyncStorePayload): Promise<SyncS
     mergeSyncPayloads(validEndpointStores.length > 0 ? validEndpointStores : [stampedPayload]) ||
     stampedPayload;
 
-  // 4. Mirror authoritative store to Firebase Firestore & Supabase asynchronously in background (0 pre-write read units consumed)
-  void (async () => {
-    try {
-      if (
-        stampedPayload.clearPaymentQr ||
-        (stampedPayload.siteSettings &&
-          stampedPayload.siteSettings.paymentQrUrl !== undefined)
-      ) {
-        const nextQr = stampedPayload.clearPaymentQr
-          ? ''
-          : stampedPayload.siteSettings?.paymentQrUrl === '/duitnow-qr-chillhealthy.svg'
-          ? ''
-          : stampedPayload.siteSettings?.paymentQrUrl || '';
-        await upsertFirebaseSyncKey(
-          FIREBASE_QR_SYNC_KEY,
-          {
-            paymentQrUrl: nextQr,
-            paymentQrMargin: stampedPayload.siteSettings?.paymentQrMargin ?? 4,
-            paymentQrScale: stampedPayload.siteSettings?.paymentQrScale ?? 100,
-            updatedAt: nowIso,
-          },
-          SYNC_CLIENT_ID
-        );
+  // 4. Mirror to Firebase Firestore & Supabase directly from the browser ONLY when /api/sync is unreachable (e.g. static hosting)
+  // or when QR photo settings are updated. When /api/sync succeeds, server.ts writes the merged store to Firestore once with sourceClientId.
+  const serverHandledSync = validEndpointStores.length > 0;
+  if (
+    !serverHandledSync ||
+    stampedPayload.clearPaymentQr ||
+    (stampedPayload.siteSettings && stampedPayload.siteSettings.paymentQrUrl !== undefined)
+  ) {
+    void (async () => {
+      try {
+        if (
+          stampedPayload.clearPaymentQr ||
+          (stampedPayload.siteSettings &&
+            stampedPayload.siteSettings.paymentQrUrl !== undefined)
+        ) {
+          const nextQr = stampedPayload.clearPaymentQr
+            ? ''
+            : stampedPayload.siteSettings?.paymentQrUrl === '/duitnow-qr-chillhealthy.svg'
+            ? ''
+            : stampedPayload.siteSettings?.paymentQrUrl || '';
+          await upsertFirebaseSyncKey(
+            FIREBASE_QR_SYNC_KEY,
+            {
+              paymentQrUrl: nextQr,
+              paymentQrMargin: stampedPayload.siteSettings?.paymentQrMargin ?? 4,
+              paymentQrScale: stampedPayload.siteSettings?.paymentQrScale ?? 100,
+              updatedAt: nowIso,
+            },
+            SYNC_CLIENT_ID
+          );
+        }
+
+        if (!serverHandledSync) {
+          const compactForGlobalDoc: SyncStorePayload = {
+            ...authoritativeStore,
+            ...(authoritativeStore.siteSettings
+              ? {
+                  siteSettings: {
+                    ...authoritativeStore.siteSettings,
+                    paymentQrUrl:
+                      authoritativeStore.siteSettings.paymentQrUrl &&
+                      authoritativeStore.siteSettings.paymentQrUrl.length > 120000
+                        ? '__FIREBASE_QR_DOC__'
+                        : authoritativeStore.siteSettings.paymentQrUrl,
+                  },
+                }
+              : {}),
+          };
+
+          await upsertFirebaseSyncKey<SyncStorePayload>(
+            GLOBAL_STORE_SYNC_KEY,
+            compactForGlobalDoc,
+            SYNC_CLIENT_ID
+          );
+        }
+      } catch {
+        // ignore background Firebase write error
       }
-
-      const compactForGlobalDoc: SyncStorePayload = {
-        ...authoritativeStore,
-        ...(authoritativeStore.siteSettings
-          ? {
-              siteSettings: {
-                ...authoritativeStore.siteSettings,
-                paymentQrUrl:
-                  authoritativeStore.siteSettings.paymentQrUrl &&
-                  authoritativeStore.siteSettings.paymentQrUrl.length > 120000
-                    ? '__FIREBASE_QR_DOC__'
-                    : authoritativeStore.siteSettings.paymentQrUrl,
-              },
-            }
-          : {}),
-      };
-
-      await upsertFirebaseSyncKey<SyncStorePayload>(
-        GLOBAL_STORE_SYNC_KEY,
-        compactForGlobalDoc,
-        SYNC_CLIENT_ID
-      );
-    } catch {
-      // ignore background Firebase write error
-    }
-  })();
+    })();
+  }
 
   if (isSupabaseConfigured()) {
     void upsertSupabaseSyncKey<SyncStorePayload>(GLOBAL_STORE_SYNC_KEY, authoritativeStore).catch(
@@ -1460,6 +1482,7 @@ export async function fetchSyncFromServer(includeCloudDocs = false): Promise<Syn
             members: merged.members,
             redemptions: merged.redemptions,
             sourceClientId: SYNC_CLIENT_ID,
+            skipFirebasePush: true,
           }),
         }).catch(() => {});
       }
@@ -1609,9 +1632,13 @@ export function subscribeToRealtimeSync(
   };
   broadcastChannel?.addEventListener('message', handleBroadcastMessage);
 
-  // 6. Re-fetch latest state from /api/sync when browser tab regains focus (`visibilitychange` / `focus`)
+  // 6. Re-fetch latest state from /api/sync when browser tab regains focus (`visibilitychange` / `focus`), debounced to avoid redundant reads
+  let lastFocusFetchAt = 0;
   const handleVisibilityOrFocus = () => {
     if (document.visibilityState === 'visible') {
+      const now = Date.now();
+      if (now - lastFocusFetchAt < 5000) return;
+      lastFocusFetchAt = now;
       void fetchSyncFromServer(false).then((store) => {
         if (!isDisposed && store) {
           onReceiveStore(store, false);
@@ -1622,24 +1649,12 @@ export function subscribeToRealtimeSync(
   window.addEventListener('focus', handleVisibilityOrFocus);
   document.addEventListener('visibilitychange', handleVisibilityOrFocus);
 
-  // 7. Fast 1.5-second live poll against /api/sync (0 Firestore quota used) so registrations & package orders update Back Office in real time
-  const pollInterval = setInterval(() => {
-    if (document.visibilityState === 'visible') {
-      void fetchSyncFromServer(false).then((store) => {
-        if (!isDisposed && store) {
-          onReceiveStore(store, false);
-        }
-      });
-    }
-  }, 1500);
-
   return () => {
     isDisposed = true;
     unsubFirebaseQr();
     unsubFirebaseGlobal();
     unsubSupabaseGlobal();
     if (reconnectTimer) clearTimeout(reconnectTimer);
-    clearInterval(pollInterval);
     try {
       eventSource?.close();
     } catch {}
