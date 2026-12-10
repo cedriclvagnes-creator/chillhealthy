@@ -43,8 +43,16 @@ service cloud.firestore {
       allow create: if isValidId(syncKey) && isValidAppSyncRecord(incoming(), syncKey);
       allow update: if isValidId(syncKey) &&
         isValidAppSyncRecord(incoming(), syncKey) &&
-        incoming().syncKey == existing().syncKey &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['payloadData', 'sourceClientId', 'updatedAtIso']);
+        incoming().syncKey == syncKey &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['syncKey', 'payloadData', 'sourceClientId', 'updatedAtIso']);
+      allow delete: if false;
+    }
+
+    match /test/{testId} {
+      allow get: if isValidId(testId);
+      allow list: if false;
+      allow create: if false;
+      allow update: if false;
       allow delete: if false;
     }
   }

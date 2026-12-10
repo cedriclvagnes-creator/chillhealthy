@@ -33,6 +33,19 @@
         }
       },
       "required": ["syncKey", "payloadData", "sourceClientId", "updatedAtIso"]
+    },
+    "ConnectionProbe": {
+      "title": "ConnectionProbe",
+      "description": "Read-only connection validation document used by testConnection() on startup.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "Connection probe status.",
+          "minLength": 1,
+          "maxLength": 32
+        }
+      }
     }
   },
   "firestore": {
@@ -41,6 +54,12 @@
         "$ref": "#/entities/AppSyncRecord"
       },
       "description": "Stores real-time synchronized store state, QR images, member profiles, carts, and kitchen redemptions indexed by syncKey."
+    },
+    "/test/{testId}": {
+      "schema": {
+        "$ref": "#/entities/ConnectionProbe"
+      },
+      "description": "Read-only connection probe path for verifying Firestore connectivity from any domain."
     }
   }
 }

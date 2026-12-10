@@ -4,64 +4,69 @@ import {
   getFirestore,
   doc,
   getDoc,
+  getDocFromServer,
   setDoc,
   onSnapshot,
-  disableNetwork,
+  enableNetwork,
   setLogLevel,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-// Suppress internal @firebase/firestore SDK console spam (such as repeated resource-exhausted backoff logs)
-// while keeping application-level structured error handling intact.
 try {
-  setLogLevel('silent');
+  setLogLevel('error');
 } catch {
   // ignore
 }
 
-const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const FIREBASE_PROJECT_ID = 'tough-rainfall-wxjsq';
+export const FIRESTORE_DATABASE_ID =
+  'ai-studio-chillhealthy-49dd491c-c06a-4e2d-984a-2093917f8cc6';
+
+const resolvedFirebaseConfig = {
+  ...firebaseConfig,
+  projectId: FIREBASE_PROJECT_ID,
+  firestoreDatabaseId: FIRESTORE_DATABASE_ID,
+};
+
+const app = initializeApp(resolvedFirebaseConfig);
+/* CRITICAL: Explicitly initialize Firestore with the provisioned database ID — never fall back to (default) */
+export const db = getFirestore(app, FIRESTORE_DATABASE_ID);
 export const auth = getAuth(app);
 
 export const FIREBASE_SYNC_COLLECTION = 'app_sync_data';
 export const FIREBASE_QR_SYNC_KEY = 'chillhealthy_qr_photo';
 
-const QUOTA_CIRCUIT_BREAKER_STORAGE_KEY = 'chillhealthy_firestore_quota_paused_until';
-const QUOTA_PAUSE_DURATION_MS = 30 * 60 * 1000; // Pause Firestore network calls for 30 minutes when daily quota is exhausted
+const LEGACY_QUOTA_STORAGE_KEY = 'chillhealthy_firestore_quota_paused_until';
+const QUOTA_COOLDOWN_DURATION_MS = 60 * 1000; // 60-second non-destructive retry cooldown on genuine resource-exhausted errors
 
 let firestoreQuotaExhaustedUntil = 0;
-let networkDisabled = false;
-const activeSnapshotUnsubscribers = new Set<() => void>();
 const lastWrittenPayloadByKey = new Map<string, string>();
 const lastFetchedCacheByKey = new Map<
   string,
-  { fetchedAt: number; record: { syncKey: string; payload: any; updatedAt: string; sourceClientId: string } | null }
->();
-const MIN_FETCH_COOLDOWN_MS = 15000;
-
-function loadQuotaBreakerState(): boolean {
-  const now = Date.now();
-  if (firestoreQuotaExhaustedUntil > now) return true;
-  if (typeof window !== 'undefined') {
-    try {
-      const raw = sessionStorage.getItem(QUOTA_CIRCUIT_BREAKER_STORAGE_KEY);
-      if (raw) {
-        const until = Number(raw);
-        if (!Number.isNaN(until) && until > now) {
-          firestoreQuotaExhaustedUntil = until;
-          return true;
-        }
-        sessionStorage.removeItem(QUOTA_CIRCUIT_BREAKER_STORAGE_KEY);
-      }
-    } catch {
-      // ignore storage errors
-    }
+  {
+    fetchedAt: number;
+    record: { syncKey: string; payload: any; updatedAt: string; sourceClientId: string } | null;
   }
-  return false;
+>();
+const MIN_FETCH_COOLDOWN_MS = 5000;
+
+// Clear any legacy sessionStorage pause flag on boot and ensure Firestore network is enabled
+if (typeof window !== 'undefined') {
+  try {
+    sessionStorage.removeItem(LEGACY_QUOTA_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+  void enableNetwork(db).catch(() => {});
 }
 
 export function isFirestoreQuotaExhausted(): boolean {
-  return loadQuotaBreakerState();
+  const now = Date.now();
+  if (firestoreQuotaExhaustedUntil > now) {
+    return true;
+  }
+  firestoreQuotaExhaustedUntil = 0;
+  return false;
 }
 
 function isQuotaExhaustedError(error: unknown): boolean {
@@ -70,42 +75,17 @@ function isQuotaExhaustedError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error);
   return (
     code === 'resource-exhausted' ||
-    msg.includes('resource-exhausted') ||
-    msg.includes('Quota exceeded') ||
-    msg.includes('maximum backoff delay')
+    msg.includes('code=resource-exhausted') ||
+    msg.includes('Quota exceeded')
   );
 }
 
+/**
+ * Applies a short, non-destructive 60s cooldown on redundant getDoc/setDoc calls if Firestore reports resource-exhausted,
+ * WITHOUT detaching active `onSnapshot` listeners or disabling the Firestore network.
+ */
 function tripFirestoreQuotaCircuitBreaker(): void {
-  const until = Date.now() + QUOTA_PAUSE_DURATION_MS;
-  firestoreQuotaExhaustedUntil = until;
-  if (typeof window !== 'undefined') {
-    try {
-      sessionStorage.setItem(QUOTA_CIRCUIT_BREAKER_STORAGE_KEY, String(until));
-    } catch {
-      // ignore
-    }
-  }
-  // Immediately unsubscribe all active onSnapshot listeners so the SDK stops retrying in a backoff loop
-  for (const unsub of Array.from(activeSnapshotUnsubscribers)) {
-    try {
-      unsub();
-    } catch {
-      // ignore
-    }
-  }
-  activeSnapshotUnsubscribers.clear();
-
-  if (!networkDisabled) {
-    networkDisabled = true;
-    void disableNetwork(db).catch(() => {});
-  }
-}
-
-// If sessionStorage already recorded quota exhaustion in this browser session, disable Firestore network immediately
-if (typeof window !== 'undefined' && loadQuotaBreakerState()) {
-  networkDisabled = true;
-  void disableNetwork(db).catch(() => {});
+  firestoreQuotaExhaustedUntil = Date.now() + QUOTA_COOLDOWN_DURATION_MS;
 }
 
 export enum OperationType {
@@ -160,6 +140,22 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+/**
+ * Validates connection to Firestore on startup as required by the Firebase integration guidelines.
+ */
+export async function testConnection(): Promise<void> {
+  if (typeof window === 'undefined') return;
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+    }
+  }
+}
+
+void testConnection();
+
 export interface FirebaseAppSyncRecord {
   syncKey: string;
   payloadData: string;
@@ -181,13 +177,17 @@ function serializeBoundedPayload(payload: any): string {
     return json;
   }
 
-  // If payload exceeds 880KB (e.g. due to multiple large base64 photos), trim base64 data from menuItems while keeping URLs and member/order records intact
   try {
     const clone = JSON.parse(json);
     if (clone && typeof clone === 'object') {
       if (Array.isArray(clone.menuItems)) {
         clone.menuItems = clone.menuItems.map((item: any) => {
-          if (item?.image && typeof item.image === 'string' && item.image.startsWith('data:') && item.image.length > 50000) {
+          if (
+            item?.image &&
+            typeof item.image === 'string' &&
+            item.image.startsWith('data:') &&
+            item.image.length > 50000
+          ) {
             return { ...item, image: '' };
           }
           return item;
@@ -228,10 +228,10 @@ function canonicalizeForDedupe(rawJson: string): string {
   return rawJson.replace(/"updatedAt"\s*:\s*"[^"]*"/g, '"updatedAt":""');
 }
 
-function withFirestoreTimeout<T>(promise: Promise<T>, timeoutMs = 1200): Promise<T> {
+function withFirestoreTimeout<T>(promise: Promise<T>, timeoutMs = 8000): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
-      reject(new Error('resource-exhausted: Firestore operation timed out in backoff queue'));
+      reject(new Error('firestore-timeout: Operation timed out'));
     }, timeoutMs);
     promise
       .then((val) => {
@@ -258,7 +258,7 @@ export function getCachedFirebaseSyncKey<T = any>(
 }
 
 /**
- * Fetches a single synchronized record from Firestore `/app_sync_data/{syncKey}` with quota circuit-breaking and read cooldown.
+ * Fetches a single synchronized record from Firestore `/app_sync_data/{syncKey}` with read cooldown.
  */
 export async function fetchFirebaseSyncKey<T = any>(
   rawSyncKey: string
@@ -278,7 +278,11 @@ export async function fetchFirebaseSyncKey<T = any>(
 
   const docPath = `${FIREBASE_SYNC_COLLECTION}/${syncKey}`;
   try {
-    const snap = await withFirestoreTimeout(getDoc(doc(db, FIREBASE_SYNC_COLLECTION, syncKey)), 1200);
+    const snap = await withFirestoreTimeout(
+      getDoc(doc(db, FIREBASE_SYNC_COLLECTION, syncKey)),
+      8000
+    );
+    firestoreQuotaExhaustedUntil = 0;
     if (!snap.exists()) {
       lastFetchedCacheByKey.set(syncKey, { fetchedAt: now, record: null });
       return null;
@@ -341,7 +345,8 @@ export async function upsertFirebaseSyncKey<T = any>(
 
   const docPath = `${FIREBASE_SYNC_COLLECTION}/${syncKey}`;
   try {
-    await withFirestoreTimeout(setDoc(doc(db, FIREBASE_SYNC_COLLECTION, syncKey), record), 1200);
+    await withFirestoreTimeout(setDoc(doc(db, FIREBASE_SYNC_COLLECTION, syncKey), record), 8000);
+    firestoreQuotaExhaustedUntil = 0;
     lastWrittenPayloadByKey.set(syncKey, canonicalPayload);
     lastFetchedCacheByKey.set(syncKey, {
       fetchedAt: Date.now(),
@@ -371,23 +376,29 @@ export async function upsertFirebaseSyncKey<T = any>(
 
 /**
  * Subscribes to real-time updates on `/app_sync_data/{syncKey}` via Firestore `onSnapshot`.
+ * Never silently detaches on transient network timeouts or cooldowns so cross-device live sync stays active.
  */
 export function subscribeFirebaseSyncKey<T = any>(
   rawSyncKey: string,
-  onUpdate: (data: { syncKey: string; payload: T; updatedAt: string; sourceClientId: string }) => void
+  onUpdate: (data: {
+    syncKey: string;
+    payload: T;
+    updatedAt: string;
+    sourceClientId: string;
+  }) => void
 ): () => void {
   const syncKey = sanitizeSyncKey(rawSyncKey);
-  if (!syncKey || typeof window === 'undefined' || isFirestoreQuotaExhausted()) {
+  if (!syncKey || typeof window === 'undefined') {
     return () => {};
   }
 
   const docPath = `${FIREBASE_SYNC_COLLECTION}/${syncKey}`;
   const docRef = doc(db, FIREBASE_SYNC_COLLECTION, syncKey);
 
-  let unsub: (() => void) | null = null;
-  unsub = onSnapshot(
+  const unsub = onSnapshot(
     docRef,
     (snapshot) => {
+      firestoreQuotaExhaustedUntil = 0;
       if (!snapshot.exists()) return;
       try {
         const data = snapshot.data() as FirebaseAppSyncRecord;
@@ -421,16 +432,11 @@ export function subscribeFirebaseSyncKey<T = any>(
     }
   );
 
-  activeSnapshotUnsubscribers.add(unsub);
-
   return () => {
-    if (unsub) {
-      activeSnapshotUnsubscribers.delete(unsub);
-      try {
-        unsub();
-      } catch {
-        // ignore
-      }
+    try {
+      unsub();
+    } catch {
+      // ignore
     }
   };
 }

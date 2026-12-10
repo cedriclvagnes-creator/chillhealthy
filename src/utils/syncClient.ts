@@ -755,9 +755,18 @@ export const PUBLIC_CLOUD_SYNC_ORIGIN =
  * synchronize instantaneously across all environments and devices worldwide.
  */
 function getSyncEndpoints(): string[] {
-  const endpoints = new Set<string>(['/api/sync']);
+  const endpoints = new Set<string>();
   if (typeof window !== 'undefined' && window.location) {
     const origin = window.location.origin;
+    const host = window.location.hostname || '';
+    const hasLocalExpressBackend =
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host.endsWith('.run.app');
+
+    if (hasLocalExpressBackend) {
+      endpoints.add('/api/sync');
+    }
     if (origin.includes('ais-dev-')) {
       endpoints.add(`${origin.replace('ais-dev-', 'ais-pre-')}/api/sync`);
     } else if (origin.includes('ais-pre-')) {
@@ -767,6 +776,7 @@ function getSyncEndpoints(): string[] {
       endpoints.add(`${PUBLIC_CLOUD_SYNC_ORIGIN}/api/sync`);
     }
   } else {
+    endpoints.add('/api/sync');
     endpoints.add(`${PUBLIC_CLOUD_SYNC_ORIGIN}/api/sync`);
   }
   return Array.from(endpoints);
@@ -1276,11 +1286,17 @@ export async function pushSyncToServer(payload: SyncStorePayload): Promise<SyncS
 
   const endpointResults = await Promise.all(endpoints.map((ep) => postToEndpoint(ep)));
   const validEndpointStores = endpointResults.filter((s): s is SyncStorePayload => Boolean(s));
-  const authoritativeStore =
-    mergeSyncPayloads(validEndpointStores.length > 0 ? validEndpointStores : [stampedPayload]) ||
-    stampedPayload;
+  const cachedGlobal =
+    getCachedFirebaseSyncKey<SyncStorePayload>(GLOBAL_STORE_SYNC_KEY)?.payload || null;
 
-  // 4. Mirror to Firebase Firestore & Supabase directly from the browser ONLY when /api/sync is unreachable (e.g. static hosting)
+  const storesToMerge: SyncStorePayload[] = [
+    ...(cachedGlobal ? [cachedGlobal] : []),
+    ...validEndpointStores,
+    stampedPayload,
+  ];
+  const authoritativeStore = mergeSyncPayloads(storesToMerge) || stampedPayload;
+
+  // 4. Mirror to Firebase Firestore & Supabase directly from the browser when /api/sync is unreachable (e.g. chill-healthy.com on Cloudflare Pages)
   // or when QR photo settings are updated. When /api/sync succeeds, server.ts writes the merged store to Firestore once with sourceClientId.
   const serverHandledSync = validEndpointStores.length > 0;
   if (
@@ -1313,17 +1329,29 @@ export async function pushSyncToServer(payload: SyncStorePayload): Promise<SyncS
         }
 
         if (!serverHandledSync) {
+          let baseGlobal = cachedGlobal;
+          if (!baseGlobal) {
+            const existingRow = await fetchFirebaseSyncKey<SyncStorePayload>(GLOBAL_STORE_SYNC_KEY);
+            baseGlobal = existingRow?.payload || null;
+          }
+          const finalMerged =
+            mergeSyncPayloads([
+              ...(baseGlobal ? [baseGlobal] : []),
+              authoritativeStore,
+              stampedPayload,
+            ]) || authoritativeStore;
+
           const compactForGlobalDoc: SyncStorePayload = {
-            ...authoritativeStore,
-            ...(authoritativeStore.siteSettings
+            ...finalMerged,
+            ...(finalMerged.siteSettings
               ? {
                   siteSettings: {
-                    ...authoritativeStore.siteSettings,
+                    ...finalMerged.siteSettings,
                     paymentQrUrl:
-                      authoritativeStore.siteSettings.paymentQrUrl &&
-                      authoritativeStore.siteSettings.paymentQrUrl.length > 120000
+                      finalMerged.siteSettings.paymentQrUrl &&
+                      finalMerged.siteSettings.paymentQrUrl.length > 120000
                         ? '__FIREBASE_QR_DOC__'
-                        : authoritativeStore.siteSettings.paymentQrUrl,
+                        : finalMerged.siteSettings.paymentQrUrl,
                   },
                 }
               : {}),
