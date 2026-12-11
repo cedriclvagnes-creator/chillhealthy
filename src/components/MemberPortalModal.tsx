@@ -82,6 +82,7 @@ import {
   buildMemberSyncKey,
   fetchMemberKeySyncData,
   subscribeToMemberKeySync,
+  sortMenuItemsOutOfStockLast,
 } from '../utils/syncClient';
 
 import {
@@ -615,9 +616,9 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
     }
   }, [currentMember]);
 
-  // Filtered menu items for daily redemption gallery
+  // Filtered menu items for daily redemption gallery (Out of stock items automatically appear last)
   const filteredMenuItems = useMemo(() => {
-    return menuItems.filter((item) => {
+    const matched = menuItems.filter((item) => {
       // Category filter
       if (selectedMealCategory === 'high-protein' && item.protein < 30) return false;
       if (selectedMealCategory === 'under-500' && item.calories >= 500) return false;
@@ -637,7 +638,8 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
 
       return true;
     });
-  }, [menuItems, selectedMealCategory, mealSearchQuery]);
+    return sortMenuItemsOutOfStockLast(matched, siteSettings.outOfStockDishes);
+  }, [menuItems, selectedMealCategory, mealSearchQuery, siteSettings.outOfStockDishes]);
 
   if (!isOpen) return null;
 

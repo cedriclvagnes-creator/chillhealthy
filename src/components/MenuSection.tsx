@@ -2,6 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { Search, Plus, Sparkles, Flame, Dumbbell, ShieldCheck, Heart, Info, Edit3, CheckCircle2, AlertCircle, ChevronDown, ChevronUp } from 'lucide-react';
 import { MealItem, Language, Category, CartItem } from '../types';
 import { MEAL_ITEMS } from '../data/menuData';
+import { sortMenuItemsOutOfStockLast } from '../utils/syncClient';
 
 interface MenuSectionProps {
   language: Language;
@@ -27,8 +28,9 @@ export const MenuSection: React.FC<MenuSectionProps> = ({
   const [isMenuExpanded, setIsMenuExpanded] = useState(true);
   const INITIAL_COUNT = 6;
 
-  const totalCount = menuItems.length;
-  const outOfStockCount = useMemo(() => menuItems.filter((m) => m.isOutOfStock).length, [menuItems]);
+  const sortedMenuItems = useMemo(() => sortMenuItemsOutOfStockLast(menuItems), [menuItems]);
+  const totalCount = sortedMenuItems.length;
+  const outOfStockCount = useMemo(() => sortedMenuItems.filter((m) => m.isOutOfStock).length, [sortedMenuItems]);
   const inStockCount = totalCount - outOfStockCount;
 
   const categories: { id: Category; labelEn: string; labelZh: string }[] = [
@@ -42,7 +44,7 @@ export const MenuSection: React.FC<MenuSectionProps> = ({
   ];
 
   const filteredMeals = useMemo(() => {
-    return menuItems.filter((meal) => {
+    const matched = sortedMenuItems.filter((meal) => {
       const matchesCategory =
         selectedCategory === 'all' || meal.category.includes(selectedCategory);
       const query = searchQuery.toLowerCase().trim();
@@ -55,7 +57,8 @@ export const MenuSection: React.FC<MenuSectionProps> = ({
         meal.ingredients.some((i) => i.toLowerCase().includes(query));
       return matchesCategory && matchesSearch;
     });
-  }, [selectedCategory, searchQuery, menuItems]);
+    return sortMenuItemsOutOfStockLast(matched);
+  }, [selectedCategory, searchQuery, sortedMenuItems]);
 
   // When filtering or searching, show all matches; when viewing all dishes without search, limit to initial count unless expanded
   const isFiltering = selectedCategory !== 'all' || Boolean(searchQuery.trim());

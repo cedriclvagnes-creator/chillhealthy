@@ -72,6 +72,8 @@ import {
   upsertMemberKeySyncData,
   fetchMemberKeySyncData,
   subscribeToMemberKeySync,
+  isValidCustomQrUrl,
+  sortMenuItemsOutOfStockLast,
 } from './utils/syncClient';
 
 const lastServerHealAttemptByKey = new Map<string, number>();
@@ -80,12 +82,7 @@ function reconcileMenuWithOutOfStockList(
   items: MealItem[],
   outOfStockIds?: string[]
 ): MealItem[] {
-  if (!Array.isArray(outOfStockIds)) return items;
-  const outSet = new Set(outOfStockIds);
-  return items.map((m) => ({
-    ...m,
-    isOutOfStock: outSet.has(m.id) || Boolean(m.isOutOfStock),
-  }));
+  return sortMenuItemsOutOfStockLast(items, outOfStockIds);
 }
 
 export default function App() {
@@ -137,12 +134,14 @@ export default function App() {
             : parsed.topInstagramVideoTitleZh;
 
         const customQr = localStorage.getItem('chillhealthy_duitnow_qr_custom') || '';
-        const cleanedParsedQr =
-          parsed.paymentQrUrl && parsed.paymentQrUrl !== '/duitnow-qr-chillhealthy.svg'
-            ? parsed.paymentQrUrl
-            : customQr && customQr !== '/duitnow-qr-chillhealthy.svg'
-            ? customQr
-            : '';
+        const backupQr = localStorage.getItem('chillhealthy_qr_photo_backup') || '';
+        const cleanedParsedQr = isValidCustomQrUrl(parsed.paymentQrUrl)
+          ? parsed.paymentQrUrl
+          : isValidCustomQrUrl(customQr)
+          ? customQr
+          : isValidCustomQrUrl(backupQr)
+          ? backupQr
+          : '';
 
         return {
           ...DEFAULT_SITE_SETTINGS,
@@ -203,7 +202,7 @@ export default function App() {
     }
   });
 
-  // Dynamic Menu Items (dishes and photos editable via Back Office, synced with official chillhealthy.com items)
+  // Dynamic Menu Items (dishes, sequence order, additions/deletions, and photos editable via Back Office)
   const [menuItems, setMenuItems] = useState<MealItem[]>(() => {
     try {
       const savedSettingsRaw = localStorage.getItem('chillhealthy_settings');
@@ -213,18 +212,17 @@ export default function App() {
       const saved = localStorage.getItem('chillhealthy_menu_v2');
       if (saved) {
         const parsed: MealItem[] = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length >= 20) {
-          const existingIds = new Set(parsed.map((m) => m.id));
-          const missing = MEAL_ITEMS.filter((m) => !existingIds.has(m.id));
-          const combined = missing.length > 0 ? [...parsed, ...missing] : parsed;
-          return reconcileMenuWithOutOfStockList(combined, savedOutIds);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const sorted = reconcileMenuWithOutOfStockList(parsed, savedOutIds);
+          localStorage.setItem('chillhealthy_menu_v2', JSON.stringify(sorted));
+          return sorted;
         }
       }
       const initial = reconcileMenuWithOutOfStockList(MEAL_ITEMS, savedOutIds);
       localStorage.setItem('chillhealthy_menu_v2', JSON.stringify(initial));
       return initial;
     } catch {
-      return MEAL_ITEMS;
+      return sortMenuItemsOutOfStockLast(MEAL_ITEMS);
     }
   });
 
@@ -552,12 +550,7 @@ export default function App() {
 
       if (incomingMenu) {
         const outIds = incomingSettings?.outOfStockDishes;
-        const syncedMenu = Array.isArray(outIds)
-          ? incomingMenu.map((m) => ({
-              ...m,
-              isOutOfStock: outIds.includes(m.id) || Boolean(m.isOutOfStock),
-            }))
-          : incomingMenu;
+        const syncedMenu = sortMenuItemsOutOfStockLast(incomingMenu, outIds);
 
         setMenuItems(syncedMenu);
         localStorage.setItem('chillhealthy_menu_v2', JSON.stringify(syncedMenu));
@@ -575,16 +568,21 @@ export default function App() {
           : incomingSettings.outOfStockDishes;
 
         setSiteSettings((prev) => {
-          const incomingQr =
-            incomingSettings.paymentQrUrl &&
-            incomingSettings.paymentQrUrl !== '/duitnow-qr-chillhealthy.svg'
-              ? incomingSettings.paymentQrUrl
-              : '';
-          const prevQr =
-            prev.paymentQrUrl && prev.paymentQrUrl !== '/duitnow-qr-chillhealthy.svg'
-              ? prev.paymentQrUrl
-              : '';
-          const resolvedQr = incomingQr || prevQr;
+          const incomingQr = isValidCustomQrUrl(incomingSettings.paymentQrUrl)
+            ? incomingSettings.paymentQrUrl!
+            : '';
+          const prevQr = isValidCustomQrUrl(prev.paymentQrUrl) ? prev.paymentQrUrl : '';
+          let localBackupQr = '';
+          try {
+            const c1 = localStorage.getItem('chillhealthy_duitnow_qr_custom');
+            const c2 = localStorage.getItem('chillhealthy_qr_photo_backup');
+            if (isValidCustomQrUrl(c1)) localBackupQr = c1!;
+            else if (isValidCustomQrUrl(c2)) localBackupQr = c2!;
+          } catch {}
+
+          const resolvedQr = payload.clearPaymentQr
+            ? ''
+            : incomingQr || prevQr || localBackupQr;
 
           const next: SiteSettings = {
             ...prev,
@@ -607,8 +605,19 @@ export default function App() {
             localStorage.setItem('chillhealthy_settings', JSON.stringify(next));
             if (resolvedQr) {
               localStorage.setItem('chillhealthy_duitnow_qr_custom', resolvedQr);
+              localStorage.setItem('chillhealthy_qr_photo_backup', resolvedQr);
+              window.dispatchEvent(new CustomEvent('chillhealthy_qr_updated'));
             }
           } catch {}
+
+          // If this browser had a valid attached QR photo that the incoming payload was missing, self-heal the cloud store
+          if (!incomingQr && resolvedQr && !payload.clearPaymentQr) {
+            const lastQrHeal = lastServerHealAttemptByKey.get('qr_heal') || 0;
+            if (Date.now() - lastQrHeal > 15000) {
+              lastServerHealAttemptByKey.set('qr_heal', Date.now());
+              void pushSyncStore({ siteSettings: next });
+            }
+          }
           return next;
         });
       }
@@ -2171,12 +2180,12 @@ export default function App() {
 
   // Back Office Maintenance Handlers (Synchronized across mobile, tablet, and website)
   const handleUpdateSiteSettings = (newSettings: SiteSettings) => {
+    const validQr = isValidCustomQrUrl(newSettings.paymentQrUrl)
+      ? newSettings.paymentQrUrl!
+      : '';
     const cleanedSettings: SiteSettings = {
       ...newSettings,
-      paymentQrUrl:
-        newSettings.paymentQrUrl === '/duitnow-qr-chillhealthy.svg'
-          ? ''
-          : newSettings.paymentQrUrl || '',
+      paymentQrUrl: validQr,
       paymentBankName: 'DuitNow QR',
     };
     setSiteSettings(cleanedSettings);
@@ -2184,9 +2193,12 @@ export default function App() {
       localStorage.setItem('chillhealthy_settings', JSON.stringify(cleanedSettings));
       if (cleanedSettings.paymentQrUrl) {
         localStorage.setItem('chillhealthy_duitnow_qr_custom', cleanedSettings.paymentQrUrl);
+        localStorage.setItem('chillhealthy_qr_photo_backup', cleanedSettings.paymentQrUrl);
       } else {
         localStorage.removeItem('chillhealthy_duitnow_qr_custom');
+        localStorage.removeItem('chillhealthy_qr_photo_backup');
       }
+      window.dispatchEvent(new CustomEvent('chillhealthy_qr_updated'));
     } catch {}
     if (cleanedSettings.kitchenPhotoUrl) {
       try {
@@ -2205,10 +2217,13 @@ export default function App() {
     if (Array.isArray(cleanedSettings.outOfStockDishes)) {
       const outSet = new Set(cleanedSettings.outOfStockDishes);
       setMenuItems((prev) => {
-        const syncedMenu = prev.map((m) => ({
-          ...m,
-          isOutOfStock: outSet.has(m.id),
-        }));
+        const syncedMenu = sortMenuItemsOutOfStockLast(
+          prev.map((m) => ({
+            ...m,
+            isOutOfStock: outSet.has(m.id),
+          })),
+          cleanedSettings.outOfStockDishes
+        );
         try {
           localStorage.setItem('chillhealthy_menu_v2', JSON.stringify(syncedMenu));
         } catch {}
@@ -2237,8 +2252,9 @@ export default function App() {
   };
 
   const handleUpdateMenuItems = (newItems: MealItem[]) => {
-    setMenuItems(newItems);
     const outIds = newItems.filter((m) => Boolean(m.isOutOfStock)).map((m) => m.id);
+    const sortedItems = sortMenuItemsOutOfStockLast(newItems, outIds);
+    setMenuItems(sortedItems);
     setSiteSettings((prev) => {
       const updatedSettings: SiteSettings = {
         ...prev,
@@ -2247,17 +2263,23 @@ export default function App() {
       try {
         localStorage.setItem('chillhealthy_settings', JSON.stringify(updatedSettings));
       } catch {}
-      void pushSyncStore({ menuItems: newItems, siteSettings: updatedSettings });
+      void pushSyncStore({
+        menuItems: sortedItems,
+        siteSettings: updatedSettings,
+        forceBroadcast: true,
+      });
       return updatedSettings;
     });
     try {
-      localStorage.setItem('chillhealthy_menu_v2', JSON.stringify(newItems));
-      window.dispatchEvent(new CustomEvent('chillhealthy_menu_updated', { detail: newItems }));
+      localStorage.setItem('chillhealthy_menu_v2', JSON.stringify(sortedItems));
+      window.dispatchEvent(new CustomEvent('chillhealthy_menu_updated', { detail: sortedItems }));
     } catch {}
     if (selectedMealForDetail) {
-      const updated = newItems.find((m) => m.id === selectedMealForDetail.id);
+      const updated = sortedItems.find((m) => m.id === selectedMealForDetail.id);
       if (updated) {
         setSelectedMealForDetail(updated);
+      } else {
+        setSelectedMealForDetail(null);
       }
     }
   };

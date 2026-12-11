@@ -53,6 +53,11 @@ import {
   Send,
   Layers,
   QrCode,
+  ArrowUp,
+  ArrowDown,
+  ChevronsUp,
+  ChevronsDown,
+  ArrowUpDown,
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import {
@@ -104,7 +109,14 @@ import {
   filterOutDeletedRedemptions,
   reconcileRedemptionsFromMembers,
   pushSyncStore,
+  isValidCustomQrUrl,
+  sortMenuItemsOutOfStockLast,
+  SYNC_CLIENT_ID,
 } from '../utils/syncClient';
+import {
+  upsertFirebaseSyncKey,
+  FIREBASE_QR_SYNC_KEY,
+} from '../utils/firebaseClient';
 
 interface BackOfficeModalProps {
   isOpen: boolean;
@@ -241,9 +253,18 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
   const heroComboPhotoFileInputRef = useRef<HTMLInputElement>(null);
   const paymentQrFileInputRef = useRef<HTMLInputElement>(null);
 
-  // Sync formSettings whenever siteSettings updates from external changes
+  // Sync formSettings whenever siteSettings updates from external changes (preserving valid attached QR photo)
   useEffect(() => {
-    setFormSettings({ ...siteSettings });
+    setFormSettings((prev) => {
+      const incomingQr = isValidCustomQrUrl(siteSettings.paymentQrUrl)
+        ? siteSettings.paymentQrUrl!
+        : '';
+      const prevQr = isValidCustomQrUrl(prev.paymentQrUrl) ? prev.paymentQrUrl! : '';
+      return {
+        ...siteSettings,
+        paymentQrUrl: incomingQr || prevQr || '',
+      };
+    });
   }, [siteSettings]);
 
   // Local editable copy of Packages
@@ -261,8 +282,10 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
     }
   }, [packages]);
 
-  // Local editable copy of Menu
-  const [editableMenu, setEditableMenu] = useState<MealItem[]>(JSON.parse(JSON.stringify(menuItems)));
+  // Local editable copy of Menu (always keeps out-of-stock dishes arranged last)
+  const [editableMenu, setEditableMenu] = useState<MealItem[]>(() =>
+    sortMenuItemsOutOfStockLast(JSON.parse(JSON.stringify(menuItems)), siteSettings.outOfStockDishes)
+  );
   const [selectedMealForEdit, setSelectedMealForEdit] = useState<MealItem | null>(editableMenu[0] || null);
   const [menuSearch, setMenuSearch] = useState('');
   const [menuStockFilter, setMenuStockFilter] = useState<'all' | 'in_stock' | 'out_of_stock'>('all');
@@ -270,14 +293,19 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
 
   // Keep local editableMenu synchronized with external menuItems
   useEffect(() => {
-    setEditableMenu(menuItems);
+    const sorted = sortMenuItemsOutOfStockLast(menuItems, siteSettings.outOfStockDishes);
+    setEditableMenu(sorted);
     if (selectedMealForEdit) {
-      const refreshed = menuItems.find((m) => m.id === selectedMealForEdit.id);
+      const refreshed = sorted.find((m) => m.id === selectedMealForEdit.id);
       if (refreshed) {
         setSelectedMealForEdit(refreshed);
+      } else {
+        setSelectedMealForEdit(sorted[0] || null);
       }
+    } else if (sorted.length > 0) {
+      setSelectedMealForEdit(sorted[0]);
     }
-  }, [menuItems]);
+  }, [menuItems, siteSettings.outOfStockDishes]);
 
   // Success toast & Synchronize Data state
   const [toastMsg, setToastMsg] = useState('');
@@ -1273,10 +1301,22 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
       onUpdateSiteSettings(updated);
       try {
         localStorage.setItem('chillhealthy_duitnow_qr_custom', finalDataUrl);
+        localStorage.setItem('chillhealthy_qr_photo_backup', finalDataUrl);
         localStorage.setItem('chillhealthy_settings', JSON.stringify(updated));
+        window.dispatchEvent(new CustomEvent('chillhealthy_qr_updated'));
       } catch {
         // ignore storage quota warning
       }
+      void upsertFirebaseSyncKey(
+        FIREBASE_QR_SYNC_KEY,
+        {
+          paymentQrUrl: finalDataUrl,
+          paymentQrMargin: updated.paymentQrMargin ?? 4,
+          paymentQrScale: updated.paymentQrScale ?? 100,
+          updatedAt: new Date().toISOString(),
+        },
+        SYNC_CLIENT_ID
+      );
       void pushSyncStore({
         siteSettings: updated,
         forceBroadcast: true,
@@ -1293,34 +1333,39 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
       const rawDataUrl = event.target?.result as string;
       if (!rawDataUrl) return;
 
-      // Optimize large camera photos so they sync rapidly and fit cleanly in localStorage across all devices
+      // Optimize QR photo so it stays crisp and scannable while remaining < 95 KB for instant inline sync across all devices
       const img = new window.Image();
       img.onload = () => {
         try {
-          const maxDim = 1200;
-          let width = img.width;
-          let height = img.height;
-          if (width > maxDim || height > maxDim) {
-            if (width > height) {
-              height = Math.round((height * maxDim) / width);
-              width = maxDim;
-            } else {
-              width = Math.round((width * maxDim) / height);
-              height = maxDim;
+          const encodeAtDim = (maxDim: number, quality: number): string => {
+            let width = img.width;
+            let height = img.height;
+            if (width > maxDim || height > maxDim) {
+              if (width > height) {
+                height = Math.round((height * maxDim) / width);
+                width = maxDim;
+              } else {
+                width = Math.round((width * maxDim) / height);
+                height = maxDim;
+              }
             }
-          }
-          const canvas = document.createElement('canvas');
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return rawDataUrl;
             ctx.fillStyle = '#FFFFFF';
             ctx.fillRect(0, 0, width, height);
             ctx.drawImage(img, 0, 0, width, height);
-            const optimizedUrl = canvas.toDataURL('image/jpeg', 0.92);
-            applyQrDataUrl(optimizedUrl);
-            return;
+            return canvas.toDataURL('image/jpeg', quality);
+          };
+
+          let optimizedUrl = encodeAtDim(740, 0.86);
+          if (optimizedUrl.length > 105000) {
+            optimizedUrl = encodeAtDim(600, 0.80);
           }
+          applyQrDataUrl(optimizedUrl);
+          return;
         } catch {
           // fallback to rawDataUrl
         }
@@ -1346,7 +1391,9 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
     onUpdateSiteSettings(updated);
     try {
       localStorage.removeItem('chillhealthy_duitnow_qr_custom');
+      localStorage.removeItem('chillhealthy_qr_photo_backup');
       localStorage.setItem('chillhealthy_settings', JSON.stringify(updated));
+      window.dispatchEvent(new CustomEvent('chillhealthy_qr_updated'));
     } catch {
       // ignore
     }
@@ -1373,13 +1420,14 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
     triggerToast(language === 'en' ? `✓ Package "${selectedPlanForEdit.title}" saved!` : `✓ 套餐 "${selectedPlanForEdit.titleZh}" 修改已保存！`);
   };
 
-  // Save Dish changes
+  // Save Dish changes (automatically arranges Out-of-Stock items last)
   const handleSaveMeal = (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedMealForEdit) return;
 
-    const updated = editableMenu.map((m) => (m.id === selectedMealForEdit.id ? selectedMealForEdit : m));
-    const outOfStockIds = updated.filter((m) => Boolean(m.isOutOfStock)).map((m) => m.id);
+    const rawUpdated = editableMenu.map((m) => (m.id === selectedMealForEdit.id ? selectedMealForEdit : m));
+    const outOfStockIds = rawUpdated.filter((m) => Boolean(m.isOutOfStock)).map((m) => m.id);
+    const updated = sortMenuItemsOutOfStockLast(rawUpdated, outOfStockIds);
     const updatedSettings = { ...formSettings, outOfStockDishes: outOfStockIds };
     setEditableMenu(updated);
     setFormSettings(updatedSettings);
@@ -1421,17 +1469,18 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
     reader.readAsDataURL(file);
   };
 
-  // Toggle stock status for a meal (In Stock vs Out of Stock)
+  // Toggle stock status for a meal (In Stock vs Out of Stock) and automatically sort Out-of-Stock items to appear last
   const handleToggleStock = (mealId: string, e?: React.MouseEvent, explicitOutOfStock?: boolean) => {
     if (e) e.stopPropagation();
-    const updated = editableMenu.map((m) => {
+    const rawUpdated = editableMenu.map((m) => {
       if (m.id === mealId) {
         const nextOut = explicitOutOfStock !== undefined ? explicitOutOfStock : !m.isOutOfStock;
         return { ...m, isOutOfStock: nextOut };
       }
       return m;
     });
-    const outOfStockIds = updated.filter((m) => Boolean(m.isOutOfStock)).map((m) => m.id);
+    const outOfStockIds = rawUpdated.filter((m) => Boolean(m.isOutOfStock)).map((m) => m.id);
+    const updated = sortMenuItemsOutOfStockLast(rawUpdated, outOfStockIds);
     const updatedSettings = { ...formSettings, outOfStockDishes: outOfStockIds };
     setEditableMenu(updated);
     setFormSettings(updatedSettings);
@@ -1448,15 +1497,16 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
     const isNowOut = target?.isOutOfStock;
     triggerToast(
       language === 'en'
-        ? `✓ "${target?.name}" marked as ${isNowOut ? '🔴 OUT OF STOCK' : '🟢 IN STOCK'} (Synced to all devices)`
-        : `✓ "${target?.nameZh}" 已设置为【${isNowOut ? '🔴 已售罄/缺货' : '🟢 正常供应'}】（已同步至所有设备）`
+        ? `✓ "${target?.name}" marked as ${isNowOut ? '🔴 OUT OF STOCK (Moved to end of menu)' : '🟢 IN STOCK'} (Synced to all devices)`
+        : `✓ "${target?.nameZh}" 已设置为【${isNowOut ? '🔴 已售罄/缺货（已自动排至菜单末尾）' : '🟢 正常供应'}】（已同步至所有设备）`
     );
   };
 
   // Mark all dishes in or out of stock in batch
   const handleMarkAllStock = (inStock: boolean) => {
-    const updated = editableMenu.map((m) => ({ ...m, isOutOfStock: !inStock }));
-    const outOfStockIds = updated.filter((m) => Boolean(m.isOutOfStock)).map((m) => m.id);
+    const rawUpdated = editableMenu.map((m) => ({ ...m, isOutOfStock: !inStock }));
+    const outOfStockIds = rawUpdated.filter((m) => Boolean(m.isOutOfStock)).map((m) => m.id);
+    const updated = sortMenuItemsOutOfStockLast(rawUpdated, outOfStockIds);
     const updatedSettings = { ...formSettings, outOfStockDishes: outOfStockIds };
     setEditableMenu(updated);
     setFormSettings(updatedSettings);
@@ -1475,7 +1525,60 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
     );
   };
 
-  // Add new dish
+  // Rearrange menu sequence (Move Up, Move Down, Move to Top, Move to Bottom, or jump to exact # position)
+  // Always keeps Out-of-Stock items arranged last after In-Stock items.
+  const handleMoveDishSequence = (
+    mealId: string,
+    action: 'up' | 'down' | 'top' | 'bottom' | number,
+    e?: React.MouseEvent
+  ) => {
+    if (e) e.stopPropagation();
+    const currentSorted = sortMenuItemsOutOfStockLast(editableMenu);
+    const target = currentSorted.find((m) => m.id === mealId);
+    if (!target) return;
+
+    const inStockList = currentSorted.filter((m) => !m.isOutOfStock);
+    const outOfStockList = currentSorted.filter((m) => Boolean(m.isOutOfStock));
+    const group = target.isOutOfStock ? [...outOfStockList] : [...inStockList];
+    const currentIndexInGroup = group.findIndex((m) => m.id === mealId);
+    if (currentIndexInGroup === -1) return;
+
+    let newIndexInGroup = currentIndexInGroup;
+    if (action === 'up') {
+      newIndexInGroup = Math.max(0, currentIndexInGroup - 1);
+    } else if (action === 'down') {
+      newIndexInGroup = Math.min(group.length - 1, currentIndexInGroup + 1);
+    } else if (action === 'top') {
+      newIndexInGroup = 0;
+    } else if (action === 'bottom') {
+      newIndexInGroup = group.length - 1;
+    } else if (typeof action === 'number') {
+      // Convert overall 1-based position into group index
+      const offset = target.isOutOfStock ? inStockList.length : 0;
+      const desiredGroupIdx = action - 1 - offset;
+      newIndexInGroup = Math.max(0, Math.min(group.length - 1, desiredGroupIdx));
+    }
+
+    if (newIndexInGroup === currentIndexInGroup) return;
+
+    const [movedItem] = group.splice(currentIndexInGroup, 1);
+    group.splice(newIndexInGroup, 0, movedItem);
+
+    const finalMenu = target.isOutOfStock
+      ? [...inStockList, ...group]
+      : [...group, ...outOfStockList];
+
+    const newOverallPosition = finalMenu.findIndex((m) => m.id === mealId) + 1;
+    setEditableMenu(finalMenu);
+    onUpdateMenuItems(finalMenu);
+    triggerToast(
+      language === 'en'
+        ? `✓ Moved "${target.name}" to sequence #${newOverallPosition} (Synced to all devices)`
+        : `✓ "${target.nameZh}" 菜单排序已移至第 #${newOverallPosition} 位（已实时同步所有设备）`
+    );
+  };
+
+  // Add new dish (placed at #1 of In-Stock menu items)
   const handleAddNewDish = () => {
     const newDish: MealItem = {
       id: `meal-custom-${Date.now()}`,
@@ -1495,22 +1598,64 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
       descriptionZh: '主厨当日特调营养均衡餐盒，低钠无味精。',
       ingredients: ['Fresh Poultry', 'Brown Rice', 'Steamed Veggies'],
       ingredientsZh: ['新鲜禽肉', '原粒糙米', '鲜蒸时蔬'],
+      isOutOfStock: false,
     };
-    const updated = [newDish, ...editableMenu];
+    const updated = sortMenuItemsOutOfStockLast([newDish, ...editableMenu]);
     setEditableMenu(updated);
     setSelectedMealForEdit(newDish);
     onUpdateMenuItems(updated);
-    triggerToast('✓ New dish added! You can now edit its photo and details.');
+    triggerToast(
+      language === 'en'
+        ? '✓ New dish added at #1! Edit its photo & details on the right and click Save.'
+        : '✓ 新菜品已添加至菜单第 #1 位！请在右侧编辑照片与详情后点击保存。'
+    );
+  };
+
+  // Delete a dish from the menu
+  const handleDeleteDish = (mealId: string, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    const target = editableMenu.find((m) => m.id === mealId);
+    if (!target) return;
+    if (editableMenu.length <= 1) {
+      triggerToast(
+        language === 'en'
+          ? '⚠️ Cannot delete the last remaining menu item.'
+          : '⚠️ 菜单至少需保留 1 款菜品，无法删除最后一款。'
+      );
+      return;
+    }
+
+    const remaining = sortMenuItemsOutOfStockLast(
+      editableMenu.filter((m) => m.id !== mealId)
+    );
+    const outOfStockIds = remaining.filter((m) => Boolean(m.isOutOfStock)).map((m) => m.id);
+    const updatedSettings = { ...formSettings, outOfStockDishes: outOfStockIds };
+
+    setEditableMenu(remaining);
+    setFormSettings(updatedSettings);
+    if (selectedMealForEdit?.id === mealId) {
+      setSelectedMealForEdit(remaining[0] || null);
+    }
+    onUpdateMenuItems(remaining);
+    onUpdateSiteSettings(updatedSettings);
+    triggerToast(
+      language === 'en'
+        ? `🗑️ Deleted "${target.name}" from menu (${remaining.length} items remaining, synced to all devices)`
+        : `🗑️ 已从菜单删除 "${target.nameZh}"（剩余 ${remaining.length} 款菜品，已实时同步所有设备）`
+    );
   };
 
   // Reset / Sync with official chillhealthy.com 24 items
   const handleResetToOfficialMenu = () => {
-    if (window.confirm(language === 'en' ? 'Sync and restore all 24 official ala carte items and live pictures from chillhealthy.com?' : '确认从 chillhealthy.com 同步并还原官方24款单点菜品及原版图片吗？')) {
-      setEditableMenu(MEAL_ITEMS);
-      onUpdateMenuItems(MEAL_ITEMS);
-      setSelectedMealForEdit(MEAL_ITEMS[0]);
-      triggerToast(language === 'en' ? '✓ Synced with official chillhealthy.com 24 items!' : '✓ 已同步官方 chillhealthy.com 24款菜品与高清原图！');
-    }
+    const restored = sortMenuItemsOutOfStockLast(MEAL_ITEMS);
+    setEditableMenu(restored);
+    onUpdateMenuItems(restored);
+    setSelectedMealForEdit(restored[0]);
+    triggerToast(
+      language === 'en'
+        ? '✓ Synced & restored all 24 official chillhealthy.com menu items!'
+        : '✓ 已同步并还原官方 chillhealthy.com 24款菜品与高清原图！'
+    );
   };
 
   return (
@@ -3240,11 +3385,12 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                   TAB 3: MENU & PICTURE EDITOR & STOCK CONTROL
                   ========================================================= */}
               {activeTab === 'menu' && (() => {
-                const totalDishesCount = editableMenu.length;
-                const outOfStockCount = editableMenu.filter((m) => m.isOutOfStock).length;
+                const sortedEditableMenu = sortMenuItemsOutOfStockLast(editableMenu);
+                const totalDishesCount = sortedEditableMenu.length;
+                const outOfStockCount = sortedEditableMenu.filter((m) => m.isOutOfStock).length;
                 const inStockCount = totalDishesCount - outOfStockCount;
 
-                const filteredMenu = editableMenu.filter((m) => {
+                const filteredMenu = sortedEditableMenu.filter((m) => {
                   const matchesSearch =
                     !menuSearch ||
                     m.name.toLowerCase().includes(menuSearch.toLowerCase()) ||
@@ -3257,6 +3403,11 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                   return true;
                 });
 
+                const selectedOverallIndex = selectedMealForEdit
+                  ? sortedEditableMenu.findIndex((m) => m.id === selectedMealForEdit.id)
+                  : -1;
+                const selectedSequenceNum = selectedOverallIndex >= 0 ? selectedOverallIndex + 1 : 1;
+
                 return (
                   <div className="space-y-6">
                     {/* Live Homepage Editor Callout Banner */}
@@ -3266,64 +3417,81 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                           <Edit3 className="w-5 h-5" />
                         </div>
                         <div>
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-2 flex-wrap">
                             <h4 className="font-bold text-stone-900 text-sm">
-                              {language === 'en' ? 'Live Homepage Visual Editor Mode' : '主页实景编辑模式'}
+                              {language === 'en'
+                                ? 'Menu Sequence, Add/Delete & Auto Out-of-Stock Sorting'
+                                : '菜单顺序排列、新增/删除菜品与售罄自动置底'}
                             </h4>
-                            <span className="text-[10px] bg-amber-200/80 text-amber-900 font-extrabold px-2 py-0.5 rounded-full border border-amber-300">
-                              {language === 'en' ? 'Live on Store' : '前台实景即时修改'}
+                            <span className="text-[10px] bg-emerald-200/80 text-emerald-950 font-extrabold px-2 py-0.5 rounded-full border border-emerald-300">
+                              {language === 'en'
+                                ? 'Out-of-Stock Automatically Appears Last'
+                                : '售罄菜品自动排在最末尾'}
                             </span>
                           </div>
                           <p className="text-xs text-stone-600 mt-0.5">
                             {language === 'en'
-                              ? 'Admin can also browse the actual homepage directly to edit photos, descriptions and stock status in real-time!'
-                              : '管理员也可直接前往前台主页，在真实网页上即时点击编辑每道餐盒照片、中英文描述与售罄/有货状态！'}
+                              ? 'Rearrange menu sequence anytime using ↑ ↓ or # position selector, add new dishes, or delete dishes. Out-of-stock dishes are automatically placed last on all customer menus!'
+                              : '可随时使用 ↑ ↓ 或序号下拉框自由调整菜单先后顺序，支持新增与删除菜品；标记为“已售罄/缺货”的菜品将自动排列在所有菜单最末尾！'}
                           </p>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        id="btn-open-live-homepage-editor"
-                        onClick={() => {
-                          if (onEnterLiveEditMode) onEnterLiveEditMode();
-                        }}
-                        className="px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-stone-950 font-black text-xs flex items-center gap-2 shrink-0 shadow-md hover:shadow-amber-400/20 active:scale-95 transition-all cursor-pointer ring-2 ring-amber-300/60"
-                      >
-                        <Edit3 className="w-4 h-4 text-stone-950" />
-                        <span>{language === 'en' ? 'Launch Homepage Editor' : '前往主页实景编辑'}</span>
-                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={handleAddNewDish}
+                          className="px-3.5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs flex items-center gap-1.5 shadow-sm transition-all cursor-pointer"
+                        >
+                          <Plus className="w-4 h-4" />
+                          <span>{language === 'en' ? '+ Add New Dish' : '+ 新增菜品'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          id="btn-open-live-homepage-editor"
+                          onClick={() => {
+                            if (onEnterLiveEditMode) onEnterLiveEditMode();
+                          }}
+                          className="px-3.5 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-stone-950 font-black text-xs flex items-center gap-1.5 shrink-0 shadow-md hover:shadow-amber-400/20 active:scale-95 transition-all cursor-pointer ring-2 ring-amber-300/60"
+                        >
+                          <Edit3 className="w-4 h-4 text-stone-950" />
+                          <span>{language === 'en' ? 'Homepage Editor' : '前台实景编辑'}</span>
+                        </button>
+                      </div>
                     </div>
 
                     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                      {/* Dish List & Stock Controls (3-4 cols) */}
-                      <div className="lg:col-span-4 xl:col-span-4 space-y-3">
-                        <div className="flex items-center justify-between">
+                      {/* Dish List, Sequence Rearrange & Stock Controls (4 cols) */}
+                      <div className="lg:col-span-5 xl:col-span-4 space-y-3">
+                        <div className="flex items-center justify-between gap-2">
                           <div>
                             <h4 className="text-xs font-bold text-stone-700 uppercase tracking-wider flex items-center gap-1.5">
                               <Utensils className="w-3.5 h-3.5 text-emerald-700" />
-                              <span>Menu & Stock Control ({editableMenu.length})</span>
+                              <span>Menu Sequence & Stock ({sortedEditableMenu.length})</span>
                             </h4>
                             <p className="text-[11px] text-stone-500">
-                              {inStockCount} In Stock · <strong className="text-rose-600">{outOfStockCount} Out of Stock</strong>
+                              {inStockCount} In Stock (#1–#{inStockCount}) ·{' '}
+                              <strong className="text-rose-600">
+                                {outOfStockCount} Out of Stock (Auto Last)
+                              </strong>
                             </p>
                           </div>
                           <div className="flex items-center gap-1.5">
                             <button
                               type="button"
                               onClick={handleResetToOfficialMenu}
-                              title="Sync with official chillhealthy.com 24 Ala Carte items"
-                              className="flex items-center gap-1 text-[11px] bg-stone-100 hover:bg-stone-200 text-stone-700 font-medium px-2 py-1 rounded-lg transition-colors cursor-pointer"
+                              title="Restore official chillhealthy.com 24 Ala Carte items"
+                              className="flex items-center gap-1 text-[11px] bg-stone-100 hover:bg-stone-200 text-stone-700 font-medium px-2 py-1.5 rounded-lg transition-colors cursor-pointer"
                             >
                               <RefreshCw className="w-3 h-3 text-emerald-700" />
-                              <span>Sync</span>
+                              <span>{language === 'en' ? 'Restore 24' : '还原24款'}</span>
                             </button>
                             <button
                               type="button"
                               onClick={handleAddNewDish}
-                              className="flex items-center gap-1 text-[11px] bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-bold px-2.5 py-1 rounded-lg transition-colors cursor-pointer"
+                              className="flex items-center gap-1 text-[11px] bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer shadow-2xs"
                             >
-                              <Plus className="w-3 h-3" />
-                              <span>Add</span>
+                              <Plus className="w-3.5 h-3.5" />
+                              <span>{language === 'en' ? 'Add Dish' : '新增菜品'}</span>
                             </button>
                           </div>
                         </div>
@@ -3362,7 +3530,7 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                 : 'text-stone-600 hover:text-rose-700'
                             }`}
                           >
-                            <span>🔴 Sold Out</span>
+                            <span>🔴 Sold Out (Last)</span>
                             <span>({outOfStockCount})</span>
                           </button>
                         </div>
@@ -3398,99 +3566,214 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                           className="w-full text-xs px-3 py-2 rounded-xl border border-stone-200 bg-white shadow-2xs"
                         />
 
-                        <div className="space-y-2 max-h-[62vh] overflow-y-auto pr-1">
+                        <div className="space-y-2 max-h-[65vh] overflow-y-auto pr-1">
                           {filteredMenu.length === 0 ? (
                             <div className="text-center py-10 text-stone-400 text-xs bg-stone-50 rounded-2xl border border-dashed border-stone-200">
                               No dishes found matching your filter.
                             </div>
                           ) : (
-                            filteredMenu.map((meal) => (
-                              <div
-                                key={meal.id}
-                                onClick={() => setSelectedMealForEdit(meal)}
-                                className={`p-2.5 rounded-2xl border flex items-center gap-2.5 cursor-pointer transition-all ${
-                                  selectedMealForEdit?.id === meal.id
-                                    ? 'border-emerald-600 bg-emerald-50/70 ring-2 ring-emerald-600/30 shadow-xs'
-                                    : meal.isOutOfStock
-                                    ? 'border-rose-200 bg-rose-50/30 hover:bg-rose-50/60'
-                                    : 'border-stone-200 bg-white hover:bg-stone-50 shadow-2xs'
-                                }`}
-                              >
-                                <div className="relative shrink-0">
-                                  <img
-                                    src={meal.image}
-                                    alt={meal.name}
-                                    referrerPolicy="no-referrer"
-                                    onError={(e) => {
-                                      e.currentTarget.src = 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=800&q=80';
-                                    }}
-                                    className={`w-14 h-14 rounded-xl object-cover border border-stone-200 ${
-                                      meal.isOutOfStock ? 'grayscale-[50%] opacity-80' : ''
-                                    }`}
-                                  />
-                                  {meal.isOutOfStock && (
-                                    <span className="absolute inset-x-0 bottom-0 bg-rose-600/90 text-white text-[8px] font-black uppercase text-center py-0.5 rounded-b-xl">
-                                      OUT
-                                    </span>
-                                  )}
-                                </div>
+                            filteredMenu.map((meal) => {
+                              const overallIdx = sortedEditableMenu.findIndex((m) => m.id === meal.id);
+                              const seqNumber = overallIdx + 1;
+                              const isOut = Boolean(meal.isOutOfStock);
+                              const minSeqForGroup = isOut ? inStockCount + 1 : 1;
+                              const maxSeqForGroup = isOut ? totalDishesCount : inStockCount;
+                              const canMoveUp = seqNumber > minSeqForGroup;
+                              const canMoveDown = seqNumber < maxSeqForGroup;
 
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex items-center justify-between gap-1">
-                                    <h5 className="text-xs font-bold text-stone-900 truncate">
-                                      {meal.name}
-                                    </h5>
-                                    <span className="text-[11px] font-black text-stone-900 shrink-0">
-                                      RM {meal.price.toFixed(2)}
-                                    </span>
-                                  </div>
-                                  <p className="text-[10px] text-stone-500 truncate">{meal.nameZh}</p>
-
-                                  <div className="flex items-center justify-between gap-1.5 mt-1.5 pt-1 border-t border-stone-100">
-                                    {meal.isOutOfStock ? (
-                                      <span className="inline-flex items-center gap-1 text-[10px] font-black text-rose-700 bg-rose-100 px-2 py-0.5 rounded-md border border-rose-200">
-                                        <span className="w-1.5 h-1.5 rounded-full bg-rose-600"></span>
-                                        <span>已售罄 / Out</span>
-                                      </span>
-                                    ) : (
-                                      <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded-md border border-emerald-200">
-                                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-600"></span>
-                                        <span>供应中 / In Stock</span>
-                                      </span>
-                                    )}
-
-                                    {/* Quick 1-Click Stock Toggle */}
-                                    <button
-                                      type="button"
-                                      onClick={(e) => handleToggleStock(meal.id, e)}
-                                      className={`text-[10px] font-bold px-2 py-0.5 rounded-md transition-colors cursor-pointer border ${
-                                        meal.isOutOfStock
-                                          ? 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-700'
-                                          : 'bg-stone-100 hover:bg-rose-100 text-stone-700 hover:text-rose-800 border-stone-200'
+                              return (
+                                <div
+                                  key={meal.id}
+                                  onClick={() => setSelectedMealForEdit(meal)}
+                                  className={`p-2.5 rounded-2xl border flex flex-col gap-2 cursor-pointer transition-all ${
+                                    selectedMealForEdit?.id === meal.id
+                                      ? 'border-emerald-600 bg-emerald-50/70 ring-2 ring-emerald-600/30 shadow-xs'
+                                      : meal.isOutOfStock
+                                      ? 'border-rose-200 bg-rose-50/35 hover:bg-rose-50/60'
+                                      : 'border-stone-200 bg-white hover:bg-stone-50 shadow-2xs'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-2.5">
+                                    {/* Sequence Badge */}
+                                    <div
+                                      className={`w-7 h-7 rounded-lg flex flex-col items-center justify-center text-[11px] font-black shrink-0 border ${
+                                        isOut
+                                          ? 'bg-rose-100 text-rose-800 border-rose-300'
+                                          : 'bg-stone-900 text-white border-stone-800'
                                       }`}
-                                      title={meal.isOutOfStock ? 'Click to mark In Stock' : 'Click to mark Out of Stock'}
+                                      title={
+                                        isOut
+                                          ? `Sequence #${seqNumber} (Auto placed in Out-of-Stock bottom section)`
+                                          : `Sequence #${seqNumber}`
+                                      }
                                     >
-                                      {meal.isOutOfStock ? '设为有货' : '设为缺货'}
-                                    </button>
+                                      #{seqNumber}
+                                    </div>
+
+                                    <div className="relative shrink-0">
+                                      <img
+                                        src={meal.image}
+                                        alt={meal.name}
+                                        referrerPolicy="no-referrer"
+                                        onError={(e) => {
+                                          e.currentTarget.src =
+                                            'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=800&q=80';
+                                        }}
+                                        className={`w-13 h-13 rounded-xl object-cover border border-stone-200 ${
+                                          meal.isOutOfStock ? 'grayscale-[50%] opacity-80' : ''
+                                        }`}
+                                      />
+                                      {meal.isOutOfStock && (
+                                        <span className="absolute inset-x-0 bottom-0 bg-rose-600/90 text-white text-[8px] font-black uppercase text-center py-0.5 rounded-b-xl">
+                                          LAST · OUT
+                                        </span>
+                                      )}
+                                    </div>
+
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex items-center justify-between gap-1">
+                                        <h5 className="text-xs font-bold text-stone-900 truncate">
+                                          {meal.name}
+                                        </h5>
+                                        <span className="text-[11px] font-black text-stone-900 shrink-0">
+                                          RM {meal.price.toFixed(2)}
+                                        </span>
+                                      </div>
+                                      <p className="text-[10px] text-stone-500 truncate">{meal.nameZh}</p>
+                                    </div>
+                                  </div>
+
+                                  {/* Rearrange Sequence + Stock + Delete Action Bar */}
+                                  <div className="flex items-center justify-between gap-1 pt-1.5 border-t border-stone-100 flex-wrap">
+                                    {/* Sequence Rearrange Controls */}
+                                    <div
+                                      className="inline-flex items-center gap-0.5 bg-stone-100 p-0.5 rounded-lg border border-stone-200"
+                                      onClick={(e) => e.stopPropagation()}
+                                    >
+                                      <button
+                                        type="button"
+                                        disabled={!canMoveUp}
+                                        onClick={(e) => handleMoveDishSequence(meal.id, 'top', e)}
+                                        className={`p-1 rounded text-[10px] font-bold transition-colors ${
+                                          canMoveUp
+                                            ? 'hover:bg-white text-stone-700 cursor-pointer'
+                                            : 'text-stone-300 cursor-not-allowed'
+                                        }`}
+                                        title={language === 'en' ? 'Move to Top (#1)' : '置顶 (#1)'}
+                                      >
+                                        <ChevronsUp className="w-3 h-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={!canMoveUp}
+                                        onClick={(e) => handleMoveDishSequence(meal.id, 'up', e)}
+                                        className={`p-1 rounded text-[10px] font-bold transition-colors ${
+                                          canMoveUp
+                                            ? 'hover:bg-white text-stone-800 cursor-pointer'
+                                            : 'text-stone-300 cursor-not-allowed'
+                                        }`}
+                                        title={language === 'en' ? 'Move Up (↑)' : '上移一位 (↑)'}
+                                      >
+                                        <ArrowUp className="w-3 h-3" />
+                                      </button>
+                                      <select
+                                        value={seqNumber}
+                                        onChange={(e) =>
+                                          handleMoveDishSequence(meal.id, Number(e.target.value))
+                                        }
+                                        className="text-[10px] font-extrabold bg-white text-stone-800 border border-stone-200 rounded px-1 py-0.5 cursor-pointer"
+                                        title={language === 'en' ? 'Select Sequence Position' : '选择菜单序号位置'}
+                                      >
+                                        {Array.from(
+                                          { length: Math.max(1, maxSeqForGroup - minSeqForGroup + 1) },
+                                          (_, i) => minSeqForGroup + i
+                                        ).map((pos) => (
+                                          <option key={pos} value={pos}>
+                                            #{pos}
+                                          </option>
+                                        ))}
+                                      </select>
+                                      <button
+                                        type="button"
+                                        disabled={!canMoveDown}
+                                        onClick={(e) => handleMoveDishSequence(meal.id, 'down', e)}
+                                        className={`p-1 rounded text-[10px] font-bold transition-colors ${
+                                          canMoveDown
+                                            ? 'hover:bg-white text-stone-800 cursor-pointer'
+                                            : 'text-stone-300 cursor-not-allowed'
+                                        }`}
+                                        title={language === 'en' ? 'Move Down (↓)' : '下移一位 (↓)'}
+                                      >
+                                        <ArrowDown className="w-3 h-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={!canMoveDown}
+                                        onClick={(e) => handleMoveDishSequence(meal.id, 'bottom', e)}
+                                        className={`p-1 rounded text-[10px] font-bold transition-colors ${
+                                          canMoveDown
+                                            ? 'hover:bg-white text-stone-700 cursor-pointer'
+                                            : 'text-stone-300 cursor-not-allowed'
+                                        }`}
+                                        title={language === 'en' ? 'Move to Bottom' : '置底'}
+                                      >
+                                        <ChevronsDown className="w-3 h-3" />
+                                      </button>
+                                    </div>
+
+                                    {/* Stock Toggle & Delete Button */}
+                                    <div className="flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        onClick={(e) => handleToggleStock(meal.id, e)}
+                                        className={`text-[10px] font-bold px-2 py-1 rounded-lg transition-colors cursor-pointer border ${
+                                          meal.isOutOfStock
+                                            ? 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-700'
+                                            : 'bg-stone-100 hover:bg-rose-100 text-stone-700 hover:text-rose-800 border-stone-200'
+                                        }`}
+                                        title={
+                                          meal.isOutOfStock
+                                            ? 'Click to mark In Stock'
+                                            : 'Click to mark Out of Stock (automatically moves to bottom)'
+                                        }
+                                      >
+                                        {meal.isOutOfStock ? '🟢 设为有货' : '🔴 设为缺货'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => handleDeleteDish(meal.id, e)}
+                                        className="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-600 text-rose-600 hover:text-white border border-rose-200 transition-colors cursor-pointer"
+                                        title={
+                                          language === 'en'
+                                            ? `Delete "${meal.name}" from menu`
+                                            : `从菜单中删除 "${meal.nameZh}"`
+                                        }
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
                                   </div>
                                 </div>
-                              </div>
-                            ))
+                              );
+                            })
                           )}
                         </div>
                       </div>
 
                       {/* Dish Editor & Picture Form (8 cols) */}
-                      <div className="lg:col-span-8 xl:col-span-8">
+                      <div className="lg:col-span-7 xl:col-span-8">
                         {selectedMealForEdit ? (
                           <form onSubmit={handleSaveMeal} className="bg-white p-6 rounded-3xl border border-stone-200 space-y-5 shadow-2xs">
                             <div className="flex flex-wrap justify-between items-center gap-2 border-b border-stone-100 pb-3">
                               <div>
-                                <h4 className="font-heading font-extrabold text-base text-stone-900 flex items-center gap-2">
-                                  <span>Edit Dish & Stock Control</span>
+                                <h4 className="font-heading font-extrabold text-base text-stone-900 flex items-center gap-2 flex-wrap">
+                                  <span className="px-2.5 py-0.5 rounded-lg bg-stone-900 text-white text-xs font-black">
+                                    #{selectedSequenceNum}
+                                  </span>
+                                  <span>Edit Dish, Sequence & Stock Control</span>
                                   {selectedMealForEdit.isOutOfStock ? (
                                     <span className="text-xs bg-rose-100 text-rose-800 font-extrabold px-2.5 py-0.5 rounded-full border border-rose-200">
-                                      🔴 Out of Stock
+                                      🔴 Out of Stock (Auto Last)
                                     </span>
                                   ) : (
                                     <span className="text-xs bg-emerald-100 text-emerald-800 font-extrabold px-2.5 py-0.5 rounded-full border border-emerald-200">
@@ -3498,13 +3781,112 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                     </span>
                                   )}
                                 </h4>
-                                <p className="text-xs text-stone-500">Dish ID: {selectedMealForEdit.id}</p>
+                                <p className="text-xs text-stone-500 mt-0.5">
+                                  Dish ID: {selectedMealForEdit.id} · Sequence #{selectedSequenceNum} of {totalDishesCount}
+                                </p>
                               </div>
 
-                              <div className="flex items-center gap-2">
+                              <div className="flex items-center gap-2 flex-wrap">
                                 <span className="text-xs font-extrabold text-emerald-800 bg-emerald-50 px-3 py-1.5 rounded-xl border border-emerald-200">
                                   RM {selectedMealForEdit.price.toFixed(2)}
                                 </span>
+                                <button
+                                  type="button"
+                                  onClick={handleAddNewDish}
+                                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1 transition-all cursor-pointer shadow-2xs"
+                                >
+                                  <Plus className="w-3.5 h-3.5" />
+                                  <span>{language === 'en' ? 'Add Dish' : '新增菜品'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => handleDeleteDish(selectedMealForEdit.id, e)}
+                                  className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white text-xs font-bold flex items-center gap-1 border border-rose-200 transition-all cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  <span>{language === 'en' ? 'Delete Dish' : '删除此菜品'}</span>
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* Sequence Order Rearrange Control Card */}
+                            <div className="p-3.5 rounded-2xl bg-stone-50 border border-stone-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                              <div>
+                                <label className="text-xs font-black text-stone-900 flex items-center gap-1.5">
+                                  <ArrowUpDown className="w-4 h-4 text-emerald-700" />
+                                  <span>
+                                    {language === 'en'
+                                      ? `Menu Display Sequence: Currently #${selectedSequenceNum} of ${totalDishesCount}`
+                                      : `菜单显示先后顺序：当前排在第 #${selectedSequenceNum} 位（共 ${totalDishesCount} 款）`}
+                                  </span>
+                                </label>
+                                <p className="text-[11px] text-stone-500 mt-0.5">
+                                  {selectedMealForEdit.isOutOfStock
+                                    ? language === 'en'
+                                      ? 'Marked Out of Stock — automatically placed in the bottom section after all In-Stock items.'
+                                      : '当前为已售罄状态，系统已自动将其排在所有有货菜品之后的末尾区域。'
+                                    : language === 'en'
+                                    ? 'Use the buttons or dropdown to rearrange this dish position on the customer menu.'
+                                    : '点击右侧按钮或下拉选择序号，即可实时调整该菜品在前台菜单的排列位置。'}
+                                </p>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                                <button
+                                  type="button"
+                                  onClick={(e) => handleMoveDishSequence(selectedMealForEdit.id, 'top', e)}
+                                  className="px-2.5 py-1.5 rounded-xl bg-white hover:bg-stone-100 text-stone-800 border border-stone-200 text-xs font-bold flex items-center gap-1 cursor-pointer shadow-2xs"
+                                >
+                                  <ChevronsUp className="w-3.5 h-3.5" />
+                                  <span>{language === 'en' ? 'Top' : '置顶'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => handleMoveDishSequence(selectedMealForEdit.id, 'up', e)}
+                                  className="px-2.5 py-1.5 rounded-xl bg-white hover:bg-stone-100 text-stone-800 border border-stone-200 text-xs font-bold flex items-center gap-1 cursor-pointer shadow-2xs"
+                                >
+                                  <ArrowUp className="w-3.5 h-3.5" />
+                                  <span>{language === 'en' ? 'Up' : '上移'}</span>
+                                </button>
+                                <select
+                                  value={selectedSequenceNum}
+                                  onChange={(e) =>
+                                    handleMoveDishSequence(selectedMealForEdit.id, Number(e.target.value))
+                                  }
+                                  className="px-2.5 py-1.5 rounded-xl bg-white text-stone-900 border border-stone-300 text-xs font-black cursor-pointer shadow-2xs"
+                                >
+                                  {Array.from(
+                                    {
+                                      length: Math.max(
+                                        1,
+                                        (selectedMealForEdit.isOutOfStock ? totalDishesCount : inStockCount) -
+                                          (selectedMealForEdit.isOutOfStock ? inStockCount + 1 : 1) +
+                                          1
+                                      ),
+                                    },
+                                    (_, i) => (selectedMealForEdit.isOutOfStock ? inStockCount + 1 : 1) + i
+                                  ).map((pos) => (
+                                    <option key={pos} value={pos}>
+                                      {language === 'en' ? `Position #${pos}` : `排在第 #${pos} 位`}
+                                    </option>
+                                  ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  onClick={(e) => handleMoveDishSequence(selectedMealForEdit.id, 'down', e)}
+                                  className="px-2.5 py-1.5 rounded-xl bg-white hover:bg-stone-100 text-stone-800 border border-stone-200 text-xs font-bold flex items-center gap-1 cursor-pointer shadow-2xs"
+                                >
+                                  <ArrowDown className="w-3.5 h-3.5" />
+                                  <span>{language === 'en' ? 'Down' : '下移'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => handleMoveDishSequence(selectedMealForEdit.id, 'bottom', e)}
+                                  className="px-2.5 py-1.5 rounded-xl bg-white hover:bg-stone-100 text-stone-800 border border-stone-200 text-xs font-bold flex items-center gap-1 cursor-pointer shadow-2xs"
+                                >
+                                  <ChevronsDown className="w-3.5 h-3.5" />
+                                  <span>{language === 'en' ? 'Bottom' : '置底'}</span>
+                                </button>
                               </div>
                             </div>
 
@@ -3518,11 +3900,11 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                 <div>
                                   <label className="text-xs font-black text-stone-900 block flex items-center gap-1.5">
                                     <AlertCircle className={`w-4 h-4 ${selectedMealForEdit.isOutOfStock ? 'text-rose-600' : 'text-emerald-700'}`} />
-                                    <span>Stock Availability / 菜品供应与售罄控制</span>
+                                    <span>Stock Availability / 菜品供应与售罄控制（售罄自动排至最末尾）</span>
                                   </label>
                                   <p className="text-xs text-stone-600 mt-0.5">
                                     {selectedMealForEdit.isOutOfStock
-                                      ? '⚠️ Currently marked as OUT OF STOCK. Customers will see "SOLD OUT" badge and cannot order.'
+                                      ? '⚠️ Currently marked as OUT OF STOCK. Automatically moved to the end of the menu with "SOLD OUT" badge.'
                                       : '✓ Currently IN STOCK. Customers can view, select, and add this dish to cart.'}
                                   </p>
                                 </div>
@@ -3548,7 +3930,7 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                         : 'bg-white text-stone-700 hover:bg-stone-100 border border-stone-200'
                                     }`}
                                   >
-                                    <span>🔴 Out of Stock (已售罄)</span>
+                                    <span>🔴 Out of Stock (已售罄置底)</span>
                                   </button>
                                 </div>
                               </div>
@@ -3813,13 +4195,23 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                               </div>
                             </div>
 
-                            <button
-                              type="submit"
-                              className="w-full py-3.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer shadow-md transition-all active:scale-[0.99]"
-                            >
-                              <Save className="w-4 h-4" />
-                              <span>Save Dish, Photo & Stock Status to Live Menu</span>
-                            </button>
+                            <div className="flex flex-col sm:flex-row items-center gap-3">
+                              <button
+                                type="submit"
+                                className="flex-1 w-full py-3.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer shadow-md transition-all active:scale-[0.99]"
+                              >
+                                <Save className="w-4 h-4" />
+                                <span>Save Dish, Photo & Stock Status to Live Menu</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => handleDeleteDish(selectedMealForEdit.id, e)}
+                                className="w-full sm:w-auto px-5 py-3.5 rounded-xl bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white font-extrabold text-xs sm:text-sm flex items-center justify-center gap-1.5 border border-rose-200 cursor-pointer transition-all"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                                <span>{language === 'en' ? 'Delete Dish' : '删除此菜品'}</span>
+                              </button>
+                            </div>
                           </form>
                         ) : (
                           <div className="text-center py-16 text-stone-400">

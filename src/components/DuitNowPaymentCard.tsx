@@ -1,7 +1,19 @@
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import { CheckCircle2, MessageCircle, ExternalLink, QrCode, AlertTriangle, Upload } from 'lucide-react';
 import { Language, SiteSettings } from '../types';
 import { buildWhatsAppUrl } from '../utils/whatsapp';
+import {
+  isValidCustomQrUrl,
+  GLOBAL_STORE_SYNC_KEY,
+  SYNC_CLIENT_ID,
+  SyncStorePayload,
+} from '../utils/syncClient';
+import {
+  fetchFirebaseSyncKey,
+  subscribeFirebaseSyncKey,
+  upsertFirebaseSyncKey,
+  FIREBASE_QR_SYNC_KEY,
+} from '../utils/firebaseClient';
 
 interface DuitNowPaymentCardProps {
   language: Language;
@@ -14,6 +26,33 @@ interface DuitNowPaymentCardProps {
   onBeforeWhatsAppClick?: () => boolean | void;
 }
 
+function getValidLocalQr(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const candidates = [
+      localStorage.getItem('chillhealthy_duitnow_qr_custom'),
+      localStorage.getItem('chillhealthy_qr_photo_backup'),
+      (() => {
+        const rawSettings = localStorage.getItem('chillhealthy_settings');
+        if (!rawSettings) return '';
+        return JSON.parse(rawSettings)?.paymentQrUrl || '';
+      })(),
+    ];
+    for (const c of candidates) {
+      if (isValidCustomQrUrl(c)) {
+        return c!.trim();
+      }
+    }
+    // Clean up corrupted sentinel if present
+    if (localStorage.getItem('chillhealthy_duitnow_qr_custom') === '__FIREBASE_QR_DOC__') {
+      localStorage.removeItem('chillhealthy_duitnow_qr_custom');
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return '';
+}
+
 export const DuitNowPaymentCard: React.FC<DuitNowPaymentCardProps> = ({
   language,
   amount,
@@ -23,14 +62,162 @@ export const DuitNowPaymentCard: React.FC<DuitNowPaymentCardProps> = ({
   onTriggerUploadClick,
   onBeforeWhatsAppClick,
 }) => {
-  const customQrFromStorage =
-    typeof window !== 'undefined' ? localStorage.getItem('chillhealthy_duitnow_qr_custom') : null;
+  const [cloudQrUrl, setCloudQrUrl] = useState<string>(() => getValidLocalQr());
+  const [cloudQrMargin, setCloudQrMargin] = useState<number | undefined>(undefined);
+  const [cloudQrScale, setCloudQrScale] = useState<number | undefined>(undefined);
 
-  const rawQr = siteSettings?.paymentQrUrl || customQrFromStorage || '';
-  const effectiveQr = rawQr && rawQr !== '/duitnow-qr-chillhealthy.svg' ? rawQr : '';
+  const propQr = isValidCustomQrUrl(siteSettings?.paymentQrUrl)
+    ? siteSettings!.paymentQrUrl!.trim()
+    : '';
+  const localQr = getValidLocalQr();
+  const effectiveQr = propQr || cloudQrUrl || localQr || '';
 
-  const qrMargin = typeof siteSettings?.paymentQrMargin === 'number' ? siteSettings.paymentQrMargin : 4;
-  const qrScale = typeof siteSettings?.paymentQrScale === 'number' ? siteSettings.paymentQrScale : 100;
+  // Persist any valid QR from props or cloud into local backup keys immediately
+  useEffect(() => {
+    if (isValidCustomQrUrl(effectiveQr)) {
+      try {
+        localStorage.setItem('chillhealthy_duitnow_qr_custom', effectiveQr);
+        localStorage.setItem('chillhealthy_qr_photo_backup', effectiveQr);
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }, [effectiveQr]);
+
+  // Direct Firestore onSnapshot + immediate fetch on mount so the attached QR photo ALWAYS appears at checkout
+  useEffect(() => {
+    let isMounted = true;
+
+    const applyIncomingQr = (
+      qrCandidate?: string | null,
+      margin?: number,
+      scale?: number
+    ) => {
+      if (!isMounted) return;
+      if (isValidCustomQrUrl(qrCandidate)) {
+        const clean = qrCandidate!.trim();
+        setCloudQrUrl(clean);
+        try {
+          localStorage.setItem('chillhealthy_duitnow_qr_custom', clean);
+          localStorage.setItem('chillhealthy_qr_photo_backup', clean);
+        } catch {}
+      }
+      if (typeof margin === 'number') setCloudQrMargin(margin);
+      if (typeof scale === 'number') setCloudQrScale(scale);
+    };
+
+    // 1. Fetch dedicated QR document and global store from Firestore immediately
+    void Promise.all([
+      fetchFirebaseSyncKey<{
+        paymentQrUrl?: string;
+        paymentQrMargin?: number;
+        paymentQrScale?: number;
+      }>(FIREBASE_QR_SYNC_KEY, true),
+      fetchFirebaseSyncKey<SyncStorePayload>(GLOBAL_STORE_SYNC_KEY),
+    ]).then(([qrRow, globalRow]) => {
+      if (!isMounted) return;
+      const qrFromDedicated = isValidCustomQrUrl(qrRow?.payload?.paymentQrUrl)
+        ? qrRow!.payload!.paymentQrUrl!
+        : '';
+      const qrFromGlobal = isValidCustomQrUrl(globalRow?.payload?.siteSettings?.paymentQrUrl)
+        ? globalRow!.payload!.siteSettings!.paymentQrUrl!
+        : '';
+      const bestCloudQr = qrFromDedicated || qrFromGlobal;
+
+      if (bestCloudQr) {
+        applyIncomingQr(
+          bestCloudQr,
+          qrRow?.payload?.paymentQrMargin ?? globalRow?.payload?.siteSettings?.paymentQrMargin,
+          qrRow?.payload?.paymentQrScale ?? globalRow?.payload?.siteSettings?.paymentQrScale
+        );
+        // Self-heal dedicated QR doc if only global had it
+        if (!qrFromDedicated && qrFromGlobal) {
+          void upsertFirebaseSyncKey(
+            FIREBASE_QR_SYNC_KEY,
+            {
+              paymentQrUrl: qrFromGlobal,
+              paymentQrMargin: globalRow?.payload?.siteSettings?.paymentQrMargin ?? 4,
+              paymentQrScale: globalRow?.payload?.siteSettings?.paymentQrScale ?? 100,
+              updatedAt: new Date().toISOString(),
+            },
+            SYNC_CLIENT_ID
+          );
+        }
+      } else {
+        // Self-heal Firestore if this browser has a valid attached QR in localStorage/props
+        const currentValid = propQr || getValidLocalQr();
+        if (isValidCustomQrUrl(currentValid)) {
+          void upsertFirebaseSyncKey(
+            FIREBASE_QR_SYNC_KEY,
+            {
+              paymentQrUrl: currentValid,
+              paymentQrMargin: siteSettings?.paymentQrMargin ?? 4,
+              paymentQrScale: siteSettings?.paymentQrScale ?? 100,
+              updatedAt: new Date().toISOString(),
+            },
+            SYNC_CLIENT_ID
+          );
+        }
+      }
+    });
+
+    // 2. Real-time Firestore listener on FIREBASE_QR_SYNC_KEY
+    const unsubQr = subscribeFirebaseSyncKey<{
+      paymentQrUrl?: string;
+      paymentQrMargin?: number;
+      paymentQrScale?: number;
+    }>(FIREBASE_QR_SYNC_KEY, (record) => {
+      if (!record?.payload) return;
+      if (isValidCustomQrUrl(record.payload.paymentQrUrl)) {
+        applyIncomingQr(
+          record.payload.paymentQrUrl,
+          record.payload.paymentQrMargin,
+          record.payload.paymentQrScale
+        );
+      }
+    });
+
+    // 3. Real-time Firestore listener on GLOBAL_STORE_SYNC_KEY
+    const unsubGlobal = subscribeFirebaseSyncKey<SyncStorePayload>(
+      GLOBAL_STORE_SYNC_KEY,
+      (record) => {
+        const s = record?.payload?.siteSettings;
+        if (s && isValidCustomQrUrl(s.paymentQrUrl)) {
+          applyIncomingQr(s.paymentQrUrl, s.paymentQrMargin, s.paymentQrScale);
+        }
+      }
+    );
+
+    const handleStorageUpdate = () => {
+      const latestLocal = getValidLocalQr();
+      if (latestLocal) {
+        setCloudQrUrl(latestLocal);
+      }
+    };
+    window.addEventListener('storage', handleStorageUpdate);
+    window.addEventListener('chillhealthy_qr_updated', handleStorageUpdate);
+
+    return () => {
+      isMounted = false;
+      unsubQr();
+      unsubGlobal();
+      window.removeEventListener('storage', handleStorageUpdate);
+      window.removeEventListener('chillhealthy_qr_updated', handleStorageUpdate);
+    };
+  }, [propQr]);
+
+  const qrMargin =
+    typeof siteSettings?.paymentQrMargin === 'number'
+      ? siteSettings.paymentQrMargin
+      : typeof cloudQrMargin === 'number'
+      ? cloudQrMargin
+      : 4;
+  const qrScale =
+    typeof siteSettings?.paymentQrScale === 'number'
+      ? siteSettings.paymentQrScale
+      : typeof cloudQrScale === 'number'
+      ? cloudQrScale
+      : 100;
 
   const paymentWhatsappMessage =
     `*Chill Healthy Trading - QR Payment Receipt*\n` +
@@ -74,6 +261,16 @@ export const DuitNowPaymentCard: React.FC<DuitNowPaymentCardProps> = ({
               style={{
                 transform: `scale(${qrScale / 100})`,
                 transformOrigin: 'center',
+              }}
+              onError={() => {
+                // If current image source fails, attempt immediate cloud recovery
+                void fetchFirebaseSyncKey<{ paymentQrUrl?: string }>(FIREBASE_QR_SYNC_KEY, true).then(
+                  (row) => {
+                    if (isValidCustomQrUrl(row?.payload?.paymentQrUrl)) {
+                      setCloudQrUrl(row!.payload!.paymentQrUrl!.trim());
+                    }
+                  }
+                );
               }}
             />
           </div>

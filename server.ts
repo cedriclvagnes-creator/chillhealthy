@@ -23,6 +23,8 @@ import {
   GLOBAL_STORE_SYNC_KEY,
   mergeSyncPayloads,
   SyncStorePayload,
+  isValidCustomQrUrl,
+  sortMenuItemsOutOfStockLast,
 } from './src/utils/syncClient';
 import {
   fetchFirebaseSyncKey,
@@ -123,12 +125,16 @@ function loadStoreFromDisk(): ServerStore {
       const parsed = JSON.parse(raw);
       const defaults = getDefaultStore();
 
-      // Ensure all official menu items exist while preserving admin edits & isOutOfStock flags
-      let mergedMenu = defaults.menuItems;
+      // Respect admin's exact menu items (including added/deleted items & custom sequence) and sort out-of-stock items last
+      let mergedMenu = sortMenuItemsOutOfStockLast(
+        defaults.menuItems,
+        parsed.siteSettings?.outOfStockDishes
+      );
       if (Array.isArray(parsed.menuItems) && parsed.menuItems.length > 0) {
-        const existingIds = new Set(parsed.menuItems.map((m: any) => m.id));
-        const missing = defaults.menuItems.filter((m) => !existingIds.has(m.id));
-        mergedMenu = [...parsed.menuItems, ...missing];
+        mergedMenu = sortMenuItemsOutOfStockLast(
+          parsed.menuItems,
+          parsed.siteSettings?.outOfStockDishes
+        );
       }
 
       const deletedMemberIds: string[] = Array.isArray(parsed.deletedMemberIds)
@@ -161,7 +167,7 @@ function loadStoreFromDisk(): ServerStore {
         ...defaults.siteSettings,
         ...(parsed.siteSettings || {}),
       };
-      if (mergedSiteSettings.paymentQrUrl === '/duitnow-qr-chillhealthy.svg') {
+      if (!isValidCustomQrUrl(mergedSiteSettings.paymentQrUrl)) {
         mergedSiteSettings.paymentQrUrl = '';
       }
       if (
@@ -220,23 +226,23 @@ function saveStoreToDisk(
     void (async () => {
       try {
         const originId = sourceClientId || 'server_node';
+        const validQr = isValidCustomQrUrl(storeToSave.siteSettings.paymentQrUrl)
+          ? storeToSave.siteSettings.paymentQrUrl
+          : '';
         const compactForFirebase: SyncStorePayload = {
           ...storeToSave,
           siteSettings: {
             ...storeToSave.siteSettings,
             paymentQrUrl:
-              storeToSave.siteSettings.paymentQrUrl &&
-              storeToSave.siteSettings.paymentQrUrl.length > 120000
-                ? '__FIREBASE_QR_DOC__'
-                : storeToSave.siteSettings.paymentQrUrl,
+              validQr && validQr.length > 450000 ? '__FIREBASE_QR_DOC__' : validQr,
           },
         };
         await upsertFirebaseSyncKey(GLOBAL_STORE_SYNC_KEY, compactForFirebase, originId);
-        if (syncQrDoc && storeToSave.siteSettings.paymentQrUrl !== undefined) {
+        if (syncQrDoc && validQr) {
           await upsertFirebaseSyncKey(
             FIREBASE_QR_SYNC_KEY,
             {
-              paymentQrUrl: storeToSave.siteSettings.paymentQrUrl || '',
+              paymentQrUrl: validQr,
               paymentQrMargin: storeToSave.siteSettings.paymentQrMargin ?? 4,
               paymentQrScale: storeToSave.siteSettings.paymentQrScale ?? 100,
               updatedAt: storeToSave.updatedAt,
@@ -266,17 +272,21 @@ async function hydrateStoreFromFirebaseCloud() {
     ]);
 
     if (fbGlobal?.payload) {
+      const qrFromDoc = isValidCustomQrUrl(fbQr?.payload?.paymentQrUrl)
+        ? fbQr!.payload!.paymentQrUrl!
+        : '';
+      const qrFromGlobal = isValidCustomQrUrl(fbGlobal.payload.siteSettings?.paymentQrUrl)
+        ? fbGlobal.payload.siteSettings!.paymentQrUrl!
+        : '';
+      const resolvedCloudQr = qrFromDoc || qrFromGlobal;
+
       const cloudStore: SyncStorePayload = {
         ...fbGlobal.payload,
         ...(fbGlobal.payload.siteSettings
           ? {
               siteSettings: {
                 ...fbGlobal.payload.siteSettings,
-                paymentQrUrl:
-                  fbQr?.payload?.paymentQrUrl ||
-                  (fbGlobal.payload.siteSettings.paymentQrUrl !== '__FIREBASE_QR_DOC__'
-                    ? fbGlobal.payload.siteSettings.paymentQrUrl || ''
-                    : ''),
+                paymentQrUrl: resolvedCloudQr,
               },
             }
           : {}),
@@ -291,6 +301,11 @@ async function hydrateStoreFromFirebaseCloud() {
           merged.redemptions || store.redemptions,
           delMems
         );
+        const rawMenu = merged.menuItems || store.menuItems;
+        const sortedMenu = sortMenuItemsOutOfStockLast(
+          rawMenu,
+          (merged.siteSettings || store.siteSettings)?.outOfStockDishes
+        );
         const nextRedemptions = reconcileRedemptionsFromMembers(
           nextMembers,
           filterOutDeletedRedemptions(
@@ -299,13 +314,13 @@ async function hydrateStoreFromFirebaseCloud() {
             delMems
           ),
           delReds,
-          merged.menuItems || store.menuItems
+          sortedMenu
         );
         store = {
           ...store,
           siteSettings: merged.siteSettings || store.siteSettings,
           packages: merged.packages || store.packages,
-          menuItems: merged.menuItems || store.menuItems,
+          menuItems: sortedMenu,
           members: nextMembers,
           deletedMemberIds: delMems,
           redemptions: nextRedemptions,
@@ -313,7 +328,7 @@ async function hydrateStoreFromFirebaseCloud() {
           refundRecords: merged.refundRecords || store.refundRecords,
           updatedAt: merged.updatedAt || new Date().toISOString(),
         };
-        saveStoreToDisk(store, false, 'server_node', true);
+        saveStoreToDisk(store, false, 'server_node', Boolean(resolvedCloudQr));
         broadcastSyncEvent('firebase_cloud');
         return;
       }
@@ -455,7 +470,7 @@ async function startServer() {
 
     if (siteSettings && typeof siteSettings === 'object') {
       const cleanedIncomingSettings = { ...siteSettings };
-      if (cleanedIncomingSettings.paymentQrUrl === '/duitnow-qr-chillhealthy.svg') {
+      if (!isValidCustomQrUrl(cleanedIncomingSettings.paymentQrUrl)) {
         cleanedIncomingSettings.paymentQrUrl = '';
       }
       if (
@@ -466,11 +481,9 @@ async function startServer() {
         cleanedIncomingSettings.paymentBankName = 'DuitNow QR';
       }
 
-      const existingQr =
-        store.siteSettings.paymentQrUrl &&
-        store.siteSettings.paymentQrUrl !== '/duitnow-qr-chillhealthy.svg'
-          ? store.siteSettings.paymentQrUrl
-          : '';
+      const existingQr = isValidCustomQrUrl(store.siteSettings.paymentQrUrl)
+        ? store.siteSettings.paymentQrUrl
+        : '';
 
       const nextQr = body.clearPaymentQr
         ? ''
@@ -481,6 +494,12 @@ async function startServer() {
         ...cleanedIncomingSettings,
         paymentQrUrl: nextQr,
       };
+      if (Array.isArray(store.siteSettings.outOfStockDishes)) {
+        store.menuItems = sortMenuItemsOutOfStockLast(
+          store.menuItems,
+          store.siteSettings.outOfStockDishes
+        );
+      }
       changed = true;
     } else if (body.clearPaymentQr) {
       store.siteSettings = {
@@ -496,7 +515,15 @@ async function startServer() {
     }
 
     if (Array.isArray(menuItems) && menuItems.length > 0) {
-      store.menuItems = menuItems;
+      store.menuItems = sortMenuItemsOutOfStockLast(
+        menuItems,
+        store.siteSettings.outOfStockDishes
+      );
+      const outIds = store.menuItems.filter((m) => Boolean(m.isOutOfStock)).map((m) => m.id);
+      store.siteSettings = {
+        ...store.siteSettings,
+        outOfStockDishes: outIds,
+      };
       changed = true;
     }
 

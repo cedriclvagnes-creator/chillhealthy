@@ -83,6 +83,63 @@ export function buildMemberSyncKey(rawPhoneOrId: string | number | null | undefi
 }
 
 /**
+ * Checks whether a payment QR URL is a valid displayable image (Data URL or HTTP/local image path)
+ * and NOT a placeholder or internal Firestore sentinel like '__FIREBASE_QR_DOC__'.
+ */
+export function isValidCustomQrUrl(url?: string | null): boolean {
+  if (!url || typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (
+    !trimmed ||
+    trimmed === '/duitnow-qr-chillhealthy.svg' ||
+    trimmed === '__FIREBASE_QR_DOC__' ||
+    trimmed === 'null' ||
+    trimmed === 'undefined'
+  ) {
+    return false;
+  }
+  return (
+    trimmed.startsWith('data:image/') ||
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('/')
+  );
+}
+
+/**
+ * Automatically arranges Out-of-Stock menu items to appear LAST while strictly preserving
+ * the custom relative sequence order of In-Stock items and Out-of-Stock items configured in Back Office.
+ */
+export function sortMenuItemsOutOfStockLast(
+  items: MealItem[],
+  outOfStockIds?: string[]
+): MealItem[] {
+  if (!Array.isArray(items) || items.length === 0) return items || [];
+  const outSet = new Set(Array.isArray(outOfStockIds) ? outOfStockIds : []);
+  const inStock: MealItem[] = [];
+  const outOfStock: MealItem[] = [];
+
+  for (const item of items) {
+    if (!item) continue;
+    const isOut =
+      outOfStockIds !== undefined
+        ? Boolean(item.isOutOfStock) || outSet.has(item.id)
+        : Boolean(item.isOutOfStock);
+    const normalizedItem: MealItem = {
+      ...item,
+      isOutOfStock: isOut,
+    };
+    if (isOut) {
+      outOfStock.push(normalizedItem);
+    } else {
+      inStock.push(normalizedItem);
+    }
+  }
+
+  return [...inStock, ...outOfStock];
+}
+
+/**
  * Ensures a MemberAccount's phone, memberNumber, and id (if phone-based) are stored strictly as canonical strings starting with '0'.
  */
 export function normalizeMemberPhoneFields(member: MemberAccount): MemberAccount {
@@ -1017,7 +1074,7 @@ export function mergeSyncPayloads(stores: SyncStorePayload[]): SyncStorePayload 
   const mergedSiteSettings = validStores.reduce((acc, s) => {
     if (!s.siteSettings) return acc;
     const next = { ...(acc || {}), ...s.siteSettings };
-    if (next.paymentQrUrl === '/duitnow-qr-chillhealthy.svg') {
+    if (!isValidCustomQrUrl(next.paymentQrUrl)) {
       next.paymentQrUrl = '';
     }
     if (
@@ -1026,10 +1083,7 @@ export function mergeSyncPayloads(stores: SyncStorePayload[]): SyncStorePayload 
     ) {
       next.paymentBankName = 'DuitNow QR';
     }
-    const prevCustomQr =
-      acc?.paymentQrUrl && acc.paymentQrUrl !== '/duitnow-qr-chillhealthy.svg'
-        ? acc.paymentQrUrl
-        : '';
+    const prevCustomQr = isValidCustomQrUrl(acc?.paymentQrUrl) ? acc!.paymentQrUrl! : '';
     if (!next.paymentQrUrl && prevCustomQr && !s.clearPaymentQr) {
       next.paymentQrUrl = prevCustomQr;
     }
@@ -1043,12 +1097,16 @@ export function mergeSyncPayloads(stores: SyncStorePayload[]): SyncStorePayload 
       .find((s) => Array.isArray(s.packages) && s.packages.length > 0)?.packages ||
     latest.packages;
 
-  const mergedMenuItems =
+  const rawMergedMenuItems =
     validStores
       .slice()
       .reverse()
       .find((s) => Array.isArray(s.menuItems) && s.menuItems.length > 0)?.menuItems ||
     latest.menuItems;
+
+  const mergedMenuItems = Array.isArray(rawMergedMenuItems)
+    ? sortMenuItemsOutOfStockLast(rawMergedMenuItems, mergedSiteSettings?.outOfStockDishes)
+    : rawMergedMenuItems;
 
   const reconciledMembers = reconcileMembersFromRedemptions(
     mergedMembers,
@@ -1404,16 +1462,12 @@ export async function pushSyncToServer(payload: SyncStorePayload): Promise<SyncS
   // so changes on chill-healthy.com, ais-pre, and ais-dev always synchronize across all devices in real time.
   void (async () => {
     try {
-      if (
-        stampedPayload.clearPaymentQr ||
-        (stampedPayload.siteSettings &&
-          stampedPayload.siteSettings.paymentQrUrl !== undefined)
-      ) {
-        const nextQr = stampedPayload.clearPaymentQr
-          ? ''
-          : stampedPayload.siteSettings?.paymentQrUrl === '/duitnow-qr-chillhealthy.svg'
-          ? ''
-          : stampedPayload.siteSettings?.paymentQrUrl || '';
+      const incomingCustomQr = isValidCustomQrUrl(stampedPayload.siteSettings?.paymentQrUrl)
+        ? stampedPayload.siteSettings!.paymentQrUrl!
+        : '';
+
+      if (stampedPayload.clearPaymentQr || incomingCustomQr) {
+        const nextQr = stampedPayload.clearPaymentQr ? '' : incomingCustomQr;
         await upsertFirebaseSyncKey(
           FIREBASE_QR_SYNC_KEY,
           {
@@ -1431,12 +1485,51 @@ export async function pushSyncToServer(payload: SyncStorePayload): Promise<SyncS
         const existingRow = await fetchFirebaseSyncKey<SyncStorePayload>(GLOBAL_STORE_SYNC_KEY);
         baseGlobal = existingRow?.payload || null;
       }
+      if (baseGlobal?.siteSettings && !isValidCustomQrUrl(baseGlobal.siteSettings.paymentQrUrl)) {
+        const qrRow =
+          getCachedFirebaseSyncKey<{ paymentQrUrl?: string }>(FIREBASE_QR_SYNC_KEY) ||
+          (await fetchFirebaseSyncKey<{ paymentQrUrl?: string }>(FIREBASE_QR_SYNC_KEY));
+        const restoredQr = isValidCustomQrUrl(qrRow?.payload?.paymentQrUrl)
+          ? qrRow!.payload!.paymentQrUrl!
+          : '';
+        baseGlobal = {
+          ...baseGlobal,
+          siteSettings: {
+            ...baseGlobal.siteSettings,
+            paymentQrUrl: restoredQr,
+          },
+        };
+      }
+
       const finalMerged =
         mergeSyncPayloads([
           ...(baseGlobal ? [baseGlobal] : []),
           authoritativeStore,
           stampedPayload,
         ]) || authoritativeStore;
+
+      const finalQr = isValidCustomQrUrl(finalMerged.siteSettings?.paymentQrUrl)
+        ? finalMerged.siteSettings!.paymentQrUrl!
+        : '';
+
+      // If finalMerged has a valid QR and FIREBASE_QR_SYNC_KEY was not yet written in this turn, ensure FIREBASE_QR_SYNC_KEY stays in sync
+      if (finalQr && !incomingCustomQr && !stampedPayload.clearPaymentQr) {
+        const cachedQrRow = getCachedFirebaseSyncKey<{ paymentQrUrl?: string }>(
+          FIREBASE_QR_SYNC_KEY
+        );
+        if (!isValidCustomQrUrl(cachedQrRow?.payload?.paymentQrUrl)) {
+          await upsertFirebaseSyncKey(
+            FIREBASE_QR_SYNC_KEY,
+            {
+              paymentQrUrl: finalQr,
+              paymentQrMargin: finalMerged.siteSettings?.paymentQrMargin ?? 4,
+              paymentQrScale: finalMerged.siteSettings?.paymentQrScale ?? 100,
+              updatedAt: nowIso,
+            },
+            SYNC_CLIENT_ID
+          );
+        }
+      }
 
       const compactForGlobalDoc: SyncStorePayload = {
         ...finalMerged,
@@ -1445,10 +1538,7 @@ export async function pushSyncToServer(payload: SyncStorePayload): Promise<SyncS
               siteSettings: {
                 ...finalMerged.siteSettings,
                 paymentQrUrl:
-                  finalMerged.siteSettings.paymentQrUrl &&
-                  finalMerged.siteSettings.paymentQrUrl.length > 120000
-                    ? '__FIREBASE_QR_DOC__'
-                    : finalMerged.siteSettings.paymentQrUrl,
+                  finalQr && finalQr.length > 450000 ? '__FIREBASE_QR_DOC__' : finalQr,
               },
             }
           : {}),
@@ -1522,33 +1612,41 @@ export async function fetchSyncFromServer(includeCloudDocs = true): Promise<Sync
 
       if (!basePayload && !qrData) return null;
 
-      if (basePayload && qrData && qrData.paymentQrUrl !== undefined) {
+      const validQrFromDoc = isValidCustomQrUrl(qrData?.paymentQrUrl)
+        ? qrData!.paymentQrUrl!
+        : '';
+      const validQrFromGlobal = isValidCustomQrUrl(basePayload?.siteSettings?.paymentQrUrl)
+        ? basePayload!.siteSettings!.paymentQrUrl!
+        : '';
+      const resolvedCloudQr = validQrFromDoc || validQrFromGlobal;
+
+      if (basePayload) {
         return {
           ...basePayload,
           siteSettings: {
             ...(basePayload.siteSettings || ({} as SiteSettings)),
-            paymentQrUrl:
-              qrData.paymentQrUrl ||
-              (basePayload.siteSettings?.paymentQrUrl !== '__FIREBASE_QR_DOC__'
-                ? basePayload.siteSettings?.paymentQrUrl || ''
-                : ''),
-            ...(qrData.paymentQrMargin !== undefined
+            paymentQrUrl: resolvedCloudQr,
+            ...(qrData?.paymentQrMargin !== undefined
               ? { paymentQrMargin: qrData.paymentQrMargin }
               : {}),
-            ...(qrData.paymentQrScale !== undefined
+            ...(qrData?.paymentQrScale !== undefined
               ? { paymentQrScale: qrData.paymentQrScale }
               : {}),
           },
         };
       }
 
-      if (basePayload && basePayload.siteSettings?.paymentQrUrl === '__FIREBASE_QR_DOC__') {
+      if (resolvedCloudQr) {
         return {
-          ...basePayload,
           siteSettings: {
-            ...basePayload.siteSettings,
-            paymentQrUrl: qrData?.paymentQrUrl || '',
-          },
+            paymentQrUrl: resolvedCloudQr,
+            ...(qrData?.paymentQrMargin !== undefined
+              ? { paymentQrMargin: qrData.paymentQrMargin }
+              : {}),
+            ...(qrData?.paymentQrScale !== undefined
+              ? { paymentQrScale: qrData.paymentQrScale }
+              : {}),
+          } as SiteSettings,
         };
       }
 
@@ -1589,8 +1687,12 @@ export async function fetchSyncFromServer(includeCloudDocs = true): Promise<Sync
         ? localServerStore.redemptions.length
         : 0;
       const mergedRedCount = Array.isArray(merged.redemptions) ? merged.redemptions.length : 0;
-      const localQr = localServerStore.siteSettings?.paymentQrUrl || '';
-      const mergedQr = merged.siteSettings?.paymentQrUrl || '';
+      const localQr = isValidCustomQrUrl(localServerStore.siteSettings?.paymentQrUrl)
+        ? localServerStore.siteSettings!.paymentQrUrl!
+        : '';
+      const mergedQr = isValidCustomQrUrl(merged.siteSettings?.paymentQrUrl)
+        ? merged.siteSettings!.paymentQrUrl!
+        : '';
 
       if (
         mergedMemberCount > localMemberCount ||
@@ -1634,12 +1736,19 @@ export function subscribeToRealtimeSync(
     paymentQrScale?: number;
   }>(FIREBASE_QR_SYNC_KEY, (record) => {
     if (isDisposed || !record || !record.payload) return;
-    latestQrCache = record.payload.paymentQrUrl;
-    if (record.sourceClientId !== SYNC_CLIENT_ID) {
+    const validQr = isValidCustomQrUrl(record.payload.paymentQrUrl)
+      ? record.payload.paymentQrUrl!
+      : '';
+    if (validQr) {
+      latestQrCache = validQr;
+    } else if (record.payload.paymentQrUrl === '') {
+      latestQrCache = '';
+    }
+    if (validQr || record.sourceClientId !== SYNC_CLIENT_ID) {
       onReceiveStore(
         {
           siteSettings: {
-            paymentQrUrl: record.payload.paymentQrUrl || '',
+            paymentQrUrl: validQr,
             ...(record.payload.paymentQrMargin !== undefined
               ? { paymentQrMargin: record.payload.paymentQrMargin }
               : {}),
@@ -1659,16 +1768,47 @@ export function subscribeToRealtimeSync(
       if (isDisposed || !record || !record.payload) return;
       if (record.sourceClientId === SYNC_CLIENT_ID) return;
       const incoming = record.payload;
-      const resolvedPayload: SyncStorePayload =
-        incoming.siteSettings?.paymentQrUrl === '__FIREBASE_QR_DOC__'
-          ? {
-              ...incoming,
-              siteSettings: {
-                ...incoming.siteSettings,
-                paymentQrUrl: latestQrCache || '',
+      const rawIncomingQr = incoming.siteSettings?.paymentQrUrl;
+      const resolvedQr = isValidCustomQrUrl(rawIncomingQr)
+        ? rawIncomingQr!
+        : isValidCustomQrUrl(latestQrCache)
+        ? latestQrCache!
+        : '';
+
+      if (rawIncomingQr === '__FIREBASE_QR_DOC__' && !resolvedQr) {
+        void fetchFirebaseSyncKey<{
+          paymentQrUrl?: string;
+          paymentQrMargin?: number;
+          paymentQrScale?: number;
+        }>(FIREBASE_QR_SYNC_KEY, true).then((qrDoc) => {
+          if (isDisposed) return;
+          const fetchedQr = isValidCustomQrUrl(qrDoc?.payload?.paymentQrUrl)
+            ? qrDoc!.payload!.paymentQrUrl!
+            : '';
+          if (fetchedQr) {
+            latestQrCache = fetchedQr;
+            onReceiveStore(
+              {
+                siteSettings: {
+                  ...(incoming.siteSettings || ({} as SiteSettings)),
+                  paymentQrUrl: fetchedQr,
+                },
               },
-            }
-          : incoming;
+              false
+            );
+          }
+        });
+      }
+
+      const resolvedPayload: SyncStorePayload = incoming.siteSettings
+        ? {
+            ...incoming,
+            siteSettings: {
+              ...incoming.siteSettings,
+              paymentQrUrl: resolvedQr,
+            },
+          }
+        : incoming;
       onReceiveStore(resolvedPayload, false);
     }
   );
