@@ -784,9 +784,11 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
 
     const currentRemaining =
       orderGenMember.activePackage && !orderGenMember.activePackage.isBurned
-        ? orderGenMember.activePackage.remainingMeals
+        ? Math.max(0, orderGenMember.activePackage.remainingMeals || 0)
         : 0;
     const newRemaining = currentRemaining + totalMealsToAdd;
+    // Both remaining and total meals reset to carried balance + newly added meals (e.g. 5 + 40 = 45/45)
+    const newTotalMeals = newRemaining;
 
     // 1. Create Official Receipt
     let createdReceipt: OfficialReceipt | null = null;
@@ -821,7 +823,7 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
         date: dateStr,
         type: 'purchase',
         amount: baseMealsToAdd,
-        note: `Order Generated: ${orderGenPlanName} (${orderGenTotalMeals} meals${orderGenBonusMeals > 0 ? ` + ${orderGenBonusMeals} bonus` : ''}) · Paid RM ${Number(orderGenPrice).toFixed(2)} [Ref: ${orderGenReferenceNo || 'Verified'}]`,
+        note: `Order Generated: ${orderGenPlanName} (${orderGenTotalMeals} meals${orderGenBonusMeals > 0 ? ` + ${orderGenBonusMeals} bonus` : ''}${currentRemaining > 0 ? ` + ${currentRemaining} carried balance = ${newRemaining}/${newTotalMeals}` : ''}) · Paid RM ${Number(orderGenPrice).toFixed(2)} [Ref: ${orderGenReferenceNo || 'Verified'}]`,
       },
     ];
 
@@ -842,13 +844,15 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
         planId: orderGenPlanId || 'custom-plan',
         planName: orderGenPlanName,
         planNameZh: orderGenPlanNameZh || orderGenPlanName,
-        totalMeals: (orderGenMember.activePackage && !orderGenMember.activePackage.isBurned ? orderGenMember.activePackage.totalMeals : 0) + totalMealsToAdd,
+        totalMeals: newTotalMeals,
         remainingMeals: newRemaining,
         purchasedDate: dateStr,
         expiryDate: calculatedExpiry,
         validityDays: validityDays,
         isActivated: false, // Takes effect on first day of meal ordering
         firstRedeemedDate: undefined,
+        adminConfirmed: orderGenPaymentConfirmed,
+        adminConfirmedAt: orderGenPaymentConfirmed ? now.toISOString() : undefined,
         autoRevivedMeals: autoRevivedCount > 0 ? autoRevivedCount : undefined,
         isBurned: false,
         price: Number(orderGenPrice),
@@ -7004,18 +7008,29 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                 if (memberToUpdate && onUpdateMemberAccount) {
                                   const existingPkg = memberToUpdate.activePackage;
                                   const hasCustomPlanChoice = Boolean(pendingPlanSelectionByPhone[cleanPkgPhone]);
+                                  const carriedBalance =
+                                    existingPkg && existingPkg.adminConfirmed !== false && !existingPkg.isBurned
+                                      ? Math.max(0, existingPkg.remainingMeals || 0)
+                                      : 0;
+                                  const nextMealsCount = carriedBalance + planTotalMeals;
+                                  const existingSafeRemaining = existingPkg ? Math.max(0, existingPkg.remainingMeals || 0) : 0;
+                                  const existingSafeTotal = existingPkg
+                                    ? Math.max(existingPkg.totalMeals || 0, existingSafeRemaining)
+                                    : 0;
                                   const updated = {
                                     ...memberToUpdate,
                                     activePackage: existingPkg && !hasCustomPlanChoice ? {
                                       ...existingPkg,
+                                      totalMeals: existingSafeTotal,
+                                      remainingMeals: existingSafeRemaining,
                                       adminConfirmed: true,
                                       adminConfirmedAt: new Date().toISOString(),
                                     } : {
                                       planId: chosenPlan.id,
                                       planName: chosenPlan.title,
                                       planNameZh: chosenPlan.titleZh,
-                                      totalMeals: planTotalMeals,
-                                      remainingMeals: existingPkg && !hasCustomPlanChoice ? existingPkg.remainingMeals : planTotalMeals,
+                                      totalMeals: nextMealsCount,
+                                      remainingMeals: nextMealsCount,
                                       purchasedDate: existingPkg?.purchasedDate || pkgOrder.deliveryDate || getTodayStr(),
                                       expiryDate: existingPkg?.expiryDate || '',
                                       validityDays: planValidityDays,
@@ -7415,10 +7430,14 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                               type="button"
                                               onClick={() => {
                                                 if (onUpdateMemberAccount) {
+                                                  const safeRemaining = Math.max(0, mem.activePackage!.remainingMeals || 0);
+                                                  const safeTotal = Math.max(mem.activePackage!.totalMeals || 0, safeRemaining);
                                                   const updated = {
                                                     ...mem,
                                                     activePackage: {
                                                       ...mem.activePackage!,
+                                                      totalMeals: safeTotal,
+                                                      remainingMeals: safeRemaining,
                                                       adminConfirmed: true,
                                                       adminConfirmedAt: new Date().toISOString(),
                                                     },
@@ -7888,7 +7907,11 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                       };
                                       setEditingMember({
                                         ...editingMember,
-                                        activePackage: { ...curPkg, remainingMeals: val },
+                                        activePackage: {
+                                          ...curPkg,
+                                          remainingMeals: val,
+                                          totalMeals: Math.max(curPkg.totalMeals || 0, val),
+                                        },
                                       });
                                     }}
                                     className="w-full px-3 py-2 rounded-xl border border-emerald-300 bg-white font-black text-emerald-900 text-sm focus:ring-2 focus:ring-emerald-600 focus:outline-none"
@@ -8739,7 +8762,9 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                             {orderGenMember?.name || 'Selected Customer'} · {orderGenPlanName}
                           </span>
                           <p className="text-emerald-200 text-[11px] mt-0.5">
-                            Adding +{baseToAdd} meals {autoRevivedCount > 0 ? `+ ${autoRevivedCount} auto-revived = +${grandToAdd} meals` : ''} (Total new balance: {finalBalance} meals)
+                            {curRemaining > 0
+                              ? `Current ${curRemaining} + Adding ${baseToAdd}${autoRevivedCount > 0 ? ` + ${autoRevivedCount} auto-revived` : ''} = ${finalBalance}/${finalBalance} meals`
+                              : `Adding +${baseToAdd} meals ${autoRevivedCount > 0 ? `+ ${autoRevivedCount} auto-revived = +${grandToAdd} meals` : ''} (Total new balance: ${finalBalance}/${finalBalance} meals)`}
                           </p>
                           <span className="text-[10px] text-emerald-300/80 block mt-1">
                             📅 Validity: {validityDays} Mon–Fri weekdays from 1st meal order (extended for public holidays & kitchen off-days)

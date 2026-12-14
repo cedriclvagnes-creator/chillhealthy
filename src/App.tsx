@@ -1924,8 +1924,9 @@ export default function App() {
           p.id === planItem.planDetails?.planId ||
           planItem.cartItemId.includes(p.id)
       ) || packages[0];
-    const totalMealsToAdd = planItem.planDetails?.mealsTotal || pkg.mealsTotal || 20;
-    const planPrice = planItem.price || planItem.planDetails?.basePrice || pkg.totalPrice || 0;
+    const planQty = Math.max(1, Number(planItem.quantity || 1));
+    const totalMealsToAdd = (planItem.planDetails?.mealsTotal || pkg.mealsTotal || 20) * planQty;
+    const planPrice = (planItem.price || planItem.planDetails?.basePrice || pkg.totalPrice || 0) * planQty;
     const normCustomerPhone = normalizeMalaysianPhone(customer.phone) || customer.phone.replace(/\D/g, '');
 
     // Check if account already exists by phone or currentMember
@@ -1967,11 +1968,12 @@ export default function App() {
     if (existingMemberMatch) {
       const existingUnburned =
         existingMemberMatch.activePackage && !existingMemberMatch.activePackage.isBurned
-          ? existingMemberMatch.activePackage.remainingMeals
+          ? Math.max(0, existingMemberMatch.activePackage.remainingMeals || 0)
           : 0;
 
       const newRemaining = existingUnburned + totalMealsToAdd + autoRevivedCount;
-      const newTotalMeals = totalMealsToAdd + autoRevivedCount;
+      // Carry forward only unburned remaining meals into the new package total (e.g. 5 balance + 40 add-up = 45/45)
+      const newTotalMeals = newRemaining;
 
       const newCreditsEntries: MemberAccount['creditsHistory'] = [
         {
@@ -1979,7 +1981,10 @@ export default function App() {
           date: today,
           type: 'purchase',
           amount: totalMealsToAdd,
-          note: `Ordered package: ${pkg.title} (${totalMealsToAdd} meals · ${planValidity} Mon-Fri weekdays validity)`,
+          note:
+            existingUnburned > 0
+              ? `Ordered add-up package: ${pkg.title} (+${totalMealsToAdd} meals added to ${existingUnburned} balance → ${newRemaining}/${newTotalMeals} meals · ${planValidity} Mon-Fri weekdays validity)`
+              : `Ordered package: ${pkg.title} (${totalMealsToAdd} meals · ${planValidity} Mon-Fri weekdays validity)`,
         },
       ];
 
@@ -2343,11 +2348,18 @@ export default function App() {
     setMembers((prev) => {
       const next = prev.map((m) => {
         if (m.id === memberId && m.activePackage) {
+          const nextRemaining = Math.max(0, m.activePackage.remainingMeals + deltaMeals);
+          const nextTotal =
+            deltaMeals > 0
+              ? Math.max(m.activePackage.totalMeals || 0, nextRemaining)
+              : m.activePackage.totalMeals;
           const updated = {
             ...m,
+            updatedAt: new Date().toISOString(),
             activePackage: {
               ...m.activePackage,
-              remainingMeals: Math.max(0, m.activePackage.remainingMeals + deltaMeals),
+              totalMeals: nextTotal,
+              remainingMeals: nextRemaining,
             },
           };
           if (currentMember?.id === memberId) {

@@ -645,40 +645,75 @@ export function mergeSingleMember(existing: MemberAccount, incoming: MemberAccou
       ? primary.activePackage
       : secondary.activePackage || null;
 
+  const getCreditEntryTimestamp = (c: MemberAccount['creditsHistory'][0]): number => {
+    if (!c) return 0;
+    const idMatch = String(c.id || '').match(/(\d{13})/);
+    if (idMatch) {
+      return Number(idMatch[1]);
+    }
+    if (c.date) {
+      const t = new Date(c.date).getTime();
+      if (!Number.isNaN(t)) return t;
+    }
+    return 0;
+  };
+
+  let latestPurchaseTs = 0;
+  for (const c of mergedCreditsList) {
+    if (c && c.type === 'purchase') {
+      const ts = getCreditEntryTimestamp(c);
+      if (ts > latestPurchaseTs) {
+        latestPurchaseTs = ts;
+      }
+    }
+  }
+
+  // Only count redemptions & refunds that occurred AFTER the most recent package purchase/add-up,
+  // so historical redemptions from prior packages never clamp a newly added balance (e.g. 5 + 40 = 45/45).
+  const creditsSinceLatestPurchase =
+    latestPurchaseTs > 0
+      ? mergedCreditsList.filter((c) => c && getCreditEntryTimestamp(c) > latestPurchaseTs)
+      : mergedCreditsList;
+
+  const redeemedSincePurchase = creditsSinceLatestPurchase
+    .filter((c) => c && c.type === 'redeem')
+    .reduce((sum, c) => sum + Math.abs(c.amount || 1), 0);
+  const refundedSincePurchase = creditsSinceLatestPurchase
+    .filter((c) => c && (c.type === 'refund' || c.type === 'bonus' || c.type === 'revive'))
+    .reduce((sum, c) => sum + Math.abs(c.amount || 0), 0);
+
   if (existing.activePackage && incoming.activePackage && primary.activePackage && secondary.activePackage) {
     const isSameOrder =
-      (existing.activePackage.signupOrderNo &&
+      ((existing.activePackage.signupOrderNo &&
         existing.activePackage.signupOrderNo === incoming.activePackage.signupOrderNo) ||
-      (existing.activePackage.planId === incoming.activePackage.planId &&
-        existing.activePackage.purchasedDate === incoming.activePackage.purchasedDate);
+        (existing.activePackage.planId === incoming.activePackage.planId &&
+          existing.activePackage.purchasedDate === incoming.activePackage.purchasedDate)) &&
+      existing.activePackage.totalMeals === incoming.activePackage.totalMeals;
+
     if (isSameOrder) {
-      const totalRedeemedInCredits = mergedCreditsList
-        .filter((c) => c && c.type === 'redeem')
-        .reduce((sum, c) => sum + Math.abs(c.amount || 1), 0);
-      const totalRefundedInCredits = mergedCreditsList
-        .filter((c) => c && (c.type === 'refund' || c.type === 'bonus' || c.type === 'revive'))
-        .reduce((sum, c) => sum + Math.abs(c.amount || 0), 0);
       const baseTotal = Math.max(
         primary.activePackage.totalMeals || 0,
-        secondary.activePackage.totalMeals || 0
+        secondary.activePackage.totalMeals || 0,
+        primary.activePackage.remainingMeals || 0
       );
       const expectedMaxRemaining = Math.max(
         0,
-        baseTotal + totalRefundedInCredits - totalRedeemedInCredits
+        baseTotal + refundedSincePurchase - redeemedSincePurchase
       );
-      const candidateRemaining = Math.min(
-        primary.activePackage.remainingMeals,
-        expectedMaxRemaining
-      );
+      const candidateRemaining =
+        redeemedSincePurchase > 0
+          ? Math.min(primary.activePackage.remainingMeals, expectedMaxRemaining)
+          : primary.activePackage.remainingMeals;
 
       resolvedActivePackage = {
         ...secondary.activePackage,
         ...primary.activePackage,
+        totalMeals: Math.max(baseTotal, candidateRemaining),
         remainingMeals: candidateRemaining,
         isActivated: Boolean(
           primary.activePackage.isActivated ||
             secondary.activePackage.isActivated ||
-            totalRedeemedInCredits > 0
+            redeemedSincePurchase > 0
         ),
         firstRedeemedDate:
           primary.activePackage.firstRedeemedDate || secondary.activePackage.firstRedeemedDate,
@@ -690,22 +725,32 @@ export function mergeSingleMember(existing: MemberAccount, incoming: MemberAccou
       };
     }
   } else if (resolvedActivePackage) {
-    const totalRedeemedInCredits = mergedCreditsList
-      .filter((c) => c && c.type === 'redeem')
-      .reduce((sum, c) => sum + Math.abs(c.amount || 1), 0);
-    const totalRefundedInCredits = mergedCreditsList
-      .filter((c) => c && (c.type === 'refund' || c.type === 'bonus' || c.type === 'revive'))
-      .reduce((sum, c) => sum + Math.abs(c.amount || 0), 0);
+    const safeTotal = Math.max(
+      resolvedActivePackage.totalMeals || 0,
+      resolvedActivePackage.remainingMeals || 0
+    );
     const expectedMaxRemaining = Math.max(
       0,
-      (resolvedActivePackage.totalMeals || 0) + totalRefundedInCredits - totalRedeemedInCredits
+      safeTotal + refundedSincePurchase - redeemedSincePurchase
     );
-    if (totalRedeemedInCredits > 0 && resolvedActivePackage.remainingMeals > expectedMaxRemaining) {
+    if (redeemedSincePurchase > 0 && resolvedActivePackage.remainingMeals > expectedMaxRemaining) {
       resolvedActivePackage = {
         ...resolvedActivePackage,
+        totalMeals: safeTotal,
         remainingMeals: expectedMaxRemaining,
       };
     }
+  }
+
+  // Self-heal any legacy package where remainingMeals exceeded totalMeals (e.g. 45/40 -> 45/45)
+  if (
+    resolvedActivePackage &&
+    (resolvedActivePackage.remainingMeals || 0) > (resolvedActivePackage.totalMeals || 0)
+  ) {
+    resolvedActivePackage = {
+      ...resolvedActivePackage,
+      totalMeals: resolvedActivePackage.remainingMeals,
+    };
   }
 
   return {
