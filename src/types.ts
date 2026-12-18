@@ -194,6 +194,32 @@ export interface HomepageContent {
   kitchenPhotoUrl?: string;
 }
 
+export interface MemberPackageOrder {
+  id: string; // Unique plan order ID (e.g. pkg-CH-261217-8492 or pkg-1797224228348)
+  orderNumber?: string; // Order / Receipt reference (e.g. CH-261217-8492)
+  planId: string;
+  planName: string;
+  planNameZh: string;
+  totalMeals: number; // Meals purchased in THIS specific plan order
+  remainingMeals: number; // Remaining balance of THIS specific plan order
+  purchasedDate: string; // YYYY-MM-DD purchase date
+  effectiveDate?: string; // YYYY-MM-DD date this plan order took effect (first redeemed meal date)
+  firstRedeemedDate?: string; // First delivery date a meal was redeemed from THIS specific plan order
+  expiryDate: string; // Effective expiry date calculated from THIS order's firstRedeemedDate + validityDays
+  validityDays: number; // Mon-Fri weekdays validity (e.g. 8, 15, 30)
+  isActivated: boolean; // false until first meal is redeemed from THIS specific plan order
+  adminConfirmed: boolean; // Admin confirmation status for THIS specific plan order
+  adminConfirmedAt?: string;
+  deliverySlot?: string;
+  price?: number;
+  autoRevivedMeals?: number;
+  isBurned?: boolean; // true if THIS specific plan order expired with unused meals
+  specialCaseExtension?: boolean;
+  specialCaseAdjustedExpiryDate?: string;
+  specialCaseNotes?: string;
+  createdAt?: string;
+}
+
 export interface MemberAccount {
   id: string;
   memberNumber?: string; // Same as handphone number e.g. 0126189919
@@ -216,6 +242,7 @@ export interface MemberAccount {
   referralBonusMealsEarned?: number; // Total free meal credits earned through referrals
   registeredAt?: string; // ISO timestamp when account was registered/created online
   updatedAt?: string; // ISO timestamp when account was last updated online
+  packageOrders?: MemberPackageOrder[]; // Separate chronological plan orders (oldest first = FIFO) so each purchase tracks its own balance & effective date
   activePackage: {
     planId: string;
     planName: string;
@@ -326,6 +353,8 @@ export interface MealRedemption {
   autoReplySentAt?: string;
   adminConfirmed?: boolean;
   adminConfirmedAt?: string;
+  packageOrderId?: string; // Links meal redemption back to the specific MemberPackageOrder lot it consumed from
+  packageOrderNumber?: string; // Human-readable plan order ref for Back Office traceability
 }
 
 export interface MealDeletionRefundRecord {

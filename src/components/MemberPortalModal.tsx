@@ -64,6 +64,10 @@ import {
   buildWhatsAppUrl,
 } from '../utils/whatsapp';
 import {
+  getMemberPackageOrders,
+  getPackageOrderStatus,
+} from '../utils/packageOrders';
+import {
   getEffectivePackageExpiry,
   getPlanValidityDays,
   getDetailedPackageValidity,
@@ -2493,19 +2497,35 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
                   {currentMember.activePackage ? (
                     <div className="flex flex-wrap items-center gap-3">
                       {/* Balance Meal Available */}
-                      <div className="bg-stone-900/90 px-3.5 py-2 rounded-xl border border-stone-700/70">
-                        <span className="text-[10px] text-emerald-400 font-bold uppercase tracking-wider block">
-                          {language === 'en' ? 'Meal Balance' : '剩余可用餐券'}
-                        </span>
-                        <div className="flex items-baseline gap-1">
-                          <span className="font-heading text-2xl sm:text-3xl font-black text-emerald-400">
-                            {currentMember.activePackage.remainingMeals}
-                          </span>
-                          <span className="text-xs text-stone-400">
-                            / {currentMember.activePackage.totalMeals}
-                          </span>
-                        </div>
-                      </div>
+                      {(() => {
+                        const portalOrders = getMemberPackageOrders(currentMember);
+                        const openPortalOrders = portalOrders.filter(
+                          (o) => o.adminConfirmed !== false && !o.isBurned && o.remainingMeals > 0
+                        );
+                        return (
+                          <div className="bg-stone-900/90 px-3.5 py-2 rounded-xl border border-stone-700/70">
+                            <span className="text-[10px] text-emerald-400 font-bold uppercase tracking-wider block">
+                              {openPortalOrders.length > 1
+                                ? language === 'en'
+                                  ? `Total Balance (${openPortalOrders.length} Plans)`
+                                  : `总可用餐券（${openPortalOrders.length} 笔配套）`
+                                : language === 'en'
+                                ? 'Meal Balance'
+                                : '剩余可用餐券'}
+                            </span>
+                            <div className="flex items-baseline gap-1">
+                              <span className="font-heading text-2xl sm:text-3xl font-black text-emerald-400">
+                                {currentMember.activePackage.remainingMeals}
+                              </span>
+                              <span className="text-xs text-stone-400">
+                                {openPortalOrders.length > 1
+                                  ? `(${openPortalOrders.map((o) => `${o.remainingMeals}/${o.totalMeals}`).join(' + ')})`
+                                  : `/ ${currentMember.activePackage.totalMeals}`}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })()}
 
                       {/* Redeem Daily Meal Button */}
                       <button
@@ -2752,6 +2772,92 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
                         )}
                       </div>
                     )}
+
+                    {/* Separate Plan Orders Breakdown (Shown whenever customer has multiple plan orders) */}
+                    {(() => {
+                      const portalOrders = getMemberPackageOrders(effectiveMember);
+                      if (portalOrders.length <= 1) return null;
+                      const suspendedDates = siteSettings?.disabledDeliveryDates || [];
+                      return (
+                        <div className="p-4 rounded-2xl bg-white border border-stone-200 shadow-2xs space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-extrabold text-stone-900 flex items-center gap-1.5">
+                              <PackageCheck className="w-4 h-4 text-emerald-700" />
+                              <span>
+                                {language === 'en'
+                                  ? `Your Separate Plan Orders (${portalOrders.length} Purchases · Used in Order)`
+                                  : `您的分单配套余额（共 ${portalOrders.length} 笔 · 按先后顺序扣餐）`}
+                              </span>
+                            </span>
+                            <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
+                              {language === 'en' ? 'Oldest Plan Consumed First' : '旧配套优先扣餐'}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            {portalOrders.map((ord, idx) => {
+                              const st = getPackageOrderStatus(ord, suspendedDates);
+                              const eff = ord.effectiveDate || ord.firstRedeemedDate;
+                              return (
+                                <div
+                                  key={ord.id}
+                                  className={`p-3 rounded-xl border text-xs flex items-center justify-between gap-3 ${
+                                    st === 'pending'
+                                      ? 'bg-amber-50 border-amber-300'
+                                      : st === 'active'
+                                      ? 'bg-emerald-50/70 border-emerald-300'
+                                      : st === 'queued'
+                                      ? 'bg-sky-50/70 border-sky-200'
+                                      : 'bg-stone-50 border-stone-200 opacity-75'
+                                  }`}
+                                >
+                                  <div className="min-w-0 space-y-0.5">
+                                    <div className="font-bold text-stone-900 truncate">
+                                      #{idx + 1} · {language === 'en' ? ord.planName : ord.planNameZh || ord.planName}
+                                    </div>
+                                    <div className="text-[10px] text-stone-600">
+                                      {language === 'en' ? 'Purchased' : '购买日'}: <strong>{ord.purchasedDate}</strong> ·{' '}
+                                      {language === 'en' ? 'Effective' : '生效日'}:{' '}
+                                      <strong className={eff ? 'text-emerald-800' : 'text-amber-700'}>
+                                        {eff || (language === 'en' ? 'Starts on 1st meal' : '首餐起算')}
+                                      </strong>
+                                    </div>
+                                    <div className="text-[10px] font-semibold text-stone-500">
+                                      {st === 'pending'
+                                        ? language === 'en'
+                                          ? '⏳ Pending Admin Confirmation'
+                                          : '⏳ 等待后台确认开通'
+                                        : st === 'queued'
+                                        ? language === 'en'
+                                          ? `Queued · Valid ${ord.validityDays} workdays once started`
+                                          : `排队中 · 启用后 ${ord.validityDays} 个工作日有效`
+                                        : st === 'active'
+                                        ? language === 'en'
+                                          ? `Active · Expires ${ord.expiryDate}`
+                                          : `生效中 · 有效期至 ${ord.expiryDate}`
+                                        : st === 'completed'
+                                        ? language === 'en'
+                                          ? 'Completed'
+                                          : '已用完'
+                                        : language === 'en'
+                                        ? `Expired ${ord.expiryDate}`
+                                        : `已于 ${ord.expiryDate} 到期`}
+                                    </div>
+                                  </div>
+                                  <div className="text-right shrink-0">
+                                    <span className="font-heading font-black text-base text-emerald-900">
+                                      {ord.remainingMeals}/{ord.totalMeals}
+                                    </span>
+                                    <span className="block text-[9px] text-stone-400 uppercase font-bold">
+                                      {language === 'en' ? 'Meals Left' : '剩余'}
+                                    </span>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                   {/* LEFT COLUMN: Delivery Settings & Order Form (4-5 cols on desktop) */}

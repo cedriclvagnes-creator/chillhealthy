@@ -49,6 +49,17 @@ import {
   getPackageDailyQuota,
   getMaxRedeemableMealsPerDay,
 } from './utils/packageExpiry';
+import {
+  getMemberPackageOrders,
+  addSeparatePackageOrderToMember,
+  deductMealsFromPackageOrdersFIFO,
+  refundMealsToPackageOrders,
+  adjustMemberPackageOrderCredits,
+  evaluateSeparatePackageOrdersExpiration,
+  getMemberMaxDailyRedeemableMeals,
+  deriveActivePackageSummary,
+  sortPackageOrdersFIFO,
+} from './utils/packageOrders';
 import { synchronizeMalaysiaWeekdayBankHolidays } from './utils/malaysiaHolidays';
 import { normalizeMalaysianPhone } from './utils/malaysiaPhone';
 import { generateUniqueOrderNumber } from './utils/whatsapp';
@@ -1283,7 +1294,7 @@ export default function App() {
     const suspended = siteSettings.disabledDeliveryDates || [];
     let membersChanged = false;
     const evaluatedMembers = members.map((m) => {
-      const { updatedMember, didBurn } = evaluateMemberPackageExpiration(m, suspended);
+      const { updatedMember, didBurn } = evaluateSeparatePackageOrdersExpiration(m, suspended);
       if (didBurn) membersChanged = true;
       return updatedMember;
     });
@@ -1602,11 +1613,13 @@ export default function App() {
       return false;
     }
 
+    const suspendedDates = siteSettings.disabledDeliveryDates || [];
+
     // Restriction: Member is only allowed to redeem up to double the package meal quota per day (unless Back Office admin override)
-    const maxDailyAllowed = getMaxRedeemableMealsPerDay(
-      activeMember.activePackage.planId,
-      activeMember.activePackage.planName,
-      packages
+    const maxDailyAllowed = getMemberMaxDailyRedeemableMeals(
+      activeMember,
+      packages,
+      suspendedDates
     );
     const activeMemberPhoneNorm = normalizeMalaysianPhone(activeMember.phone || activeMember.id || '');
     const existingDateMeals = redemptions
@@ -1624,24 +1637,24 @@ export default function App() {
       return false;
     }
 
-    const suspendedDates = siteSettings.disabledDeliveryDates || [];
-
-    // Check if package is expired / burned (unless admin override or special case)
-    const expiryInfo = getEffectivePackageExpiry(activeMember.activePackage, suspendedDates);
-    if (!isAdminOverride && expiryInfo.isActivated && expiryInfo.isExpired && !activeMember.activePackage.specialCaseExtension) {
+    // Deduct meals in FIFO order across separate plan orders, activating each plan order's
+    // own effective date & expiry ONLY when its first meal is consumed!
+    const firstMealDate = redemptionData.deliveryDate || getTodayStr();
+    const fifoResult = deductMealsFromPackageOrdersFIFO(
+      activeMember,
+      qty,
+      firstMealDate,
+      suspendedDates,
+      isAdminOverride
+    );
+    if (!fifoResult.success) {
       return false;
     }
 
-    // Activate package validity on first meal order if not yet activated!
-    const isFirstOrder = !activeMember.activePackage.isActivated || !activeMember.activePackage.firstRedeemedDate;
-    const firstMealDate = redemptionData.deliveryDate || getTodayStr();
-    const activatedPkg = isFirstOrder
-      ? activatePackageOnFirstOrder(activeMember.activePackage, firstMealDate, suspendedDates)
-      : activeMember.activePackage;
-
+    const primaryAlloc = fifoResult.allocations[0];
     const nowIso = new Date().toISOString();
 
-    // Create redemption ticket with standardized unique order number
+    // Create redemption ticket with standardized unique order number & plan order trace
     const orderNo = redemptionData.orderNumber || generateUniqueOrderNumber('CH');
     const newRedemption: MealRedemption = {
       ...redemptionData,
@@ -1653,18 +1666,28 @@ export default function App() {
       orderType: redemptionData.orderType || 'Meal Plan Redemption',
       status: isAdminOverride ? 'Confirmed' : 'Pending',
       adminConfirmed: isAdminOverride ? true : redemptionData.adminConfirmed,
+      packageOrderId: primaryAlloc?.orderId,
+      packageOrderNumber: primaryAlloc?.orderNumber,
       createdAt: nowIso,
       recipeStandard: redemptionData.recipeStandard || 'Standard Chef Recipe',
     };
+
+    const allocSummary = fifoResult.allocations
+      .map((a) => {
+        const refTag = a.orderNumber ? `#${a.orderNumber}` : a.planName;
+        const actTag = a.justActivated
+          ? ` · Activated effective ${a.effectiveDate} until ${a.expiryDate}`
+          : '';
+        return `${refTag}: -${a.deducted} (${a.remainingAfter}/${a.totalMeals} left${actTag})`;
+      })
+      .join(' | ');
 
     // Deduct credits & stamp updatedAt so cloud sync knows this member record is newer
     const updatedMember: MemberAccount = {
       ...activeMember,
       updatedAt: nowIso,
-      activePackage: {
-        ...activatedPkg,
-        remainingMeals: Math.max(0, activatedPkg.remainingMeals - qty),
-      },
+      packageOrders: fifoResult.updatedOrders,
+      activePackage: fifoResult.updatedActivePackage,
       creditsHistory: [
         {
           id: `cr-${Date.now()}`,
@@ -1673,11 +1696,7 @@ export default function App() {
           amount: -qty,
           note: `Redeemed ${qty}x ${redemptionData.mealName} for ${redemptionData.deliveryDate} [#${orderNo}]${
             isAdminOverride ? ' (Ordered by Back Office)' : ''
-          }${
-            isFirstOrder
-              ? ` (First meal order · Package validity activated until ${activatedPkg.expiryDate})`
-              : ''
-          }`,
+          }${allocSummary ? ` [${allocSummary}]` : ''}`,
         },
         ...(activeMember.creditsHistory || []),
       ],
@@ -1745,11 +1764,13 @@ export default function App() {
     const totalDeduct = redemptionsList.reduce((sum, r) => sum + (r.quantity || 1), 0);
     if (activeMember.activePackage.remainingMeals < totalDeduct) return false;
 
+    const suspendedDates = siteSettings.disabledDeliveryDates || [];
+
     // Enforce max daily quota and 5:00 PM cutoff for each date in batch
-    const maxDailyAllowed = getMaxRedeemableMealsPerDay(
-      activeMember.activePackage.planId,
-      activeMember.activePackage.planName,
-      packages
+    const maxDailyAllowed = getMemberMaxDailyRedeemableMeals(
+      activeMember,
+      packages,
+      suspendedDates
     );
     const activeMemberPhoneNorm = normalizeMalaysianPhone(activeMember.phone || activeMember.id || '');
     for (const item of redemptionsList) {
@@ -1771,37 +1792,49 @@ export default function App() {
       }
     }
 
-    const suspendedDates = siteSettings.disabledDeliveryDates || [];
-
-    // Check if package is expired / burned
-    const expiryInfo = getEffectivePackageExpiry(activeMember.activePackage, suspendedDates);
-    if (expiryInfo.isActivated && expiryInfo.isExpired) {
-      return false;
-    }
-
-    // Activate package validity on first meal order if not yet activated!
-    const isFirstOrder = !activeMember.activePackage.isActivated || !activeMember.activePackage.firstRedeemedDate;
-    const sortedDeliveryDates = redemptionsList
-      .map((r) => r.deliveryDate)
-      .filter(Boolean)
-      .sort();
-    const firstMealDate = sortedDeliveryDates[0] || getTodayStr();
-    const activatedPkg = isFirstOrder
-      ? activatePackageOnFirstOrder(activeMember.activePackage, firstMealDate, suspendedDates)
-      : activeMember.activePackage;
-
     const nowIso = new Date().toISOString();
     const seenOrderNumbers = new Set<string>();
 
-    const newTickets: MealRedemption[] = redemptionsList.map((r, i) => {
+    // Deduct each ticket sequentially in chronological deliveryDate order so if an older plan
+    // finishes mid-week, the newer plan activates on the exact day its first meal is scheduled!
+    const sortedInput = [...redemptionsList].sort((a, b) =>
+      (a.deliveryDate || '').localeCompare(b.deliveryDate || '')
+    );
+
+    let rollingMember: MemberAccount = activeMember;
+    const newTickets: MealRedemption[] = [];
+    const newCreditEntries: MemberAccount['creditsHistory'] = [];
+
+    for (let i = 0; i < sortedInput.length; i++) {
+      const r = sortedInput[i];
+      const itemQty = r.quantity || 1;
+      const stepRes = deductMealsFromPackageOrdersFIFO(
+        rollingMember,
+        itemQty,
+        r.deliveryDate || getTodayStr(),
+        suspendedDates,
+        false
+      );
+      if (!stepRes.success) {
+        return false;
+      }
+
+      rollingMember = {
+        ...rollingMember,
+        packageOrders: stepRes.updatedOrders,
+        activePackage: stepRes.updatedActivePackage,
+      };
+
       const baseOrderNo = r.orderNumber || generateUniqueOrderNumber('CH');
       const uniqueOrderNo =
-        redemptionsList.length > 1 && seenOrderNumbers.has(baseOrderNo)
+        sortedInput.length > 1 && seenOrderNumbers.has(baseOrderNo)
           ? `${baseOrderNo}-D${i + 1}`
           : baseOrderNo;
       seenOrderNumbers.add(baseOrderNo);
       seenOrderNumbers.add(uniqueOrderNo);
-      return {
+
+      const primaryAlloc = stepRes.allocations[0];
+      const ticket: MealRedemption = {
         ...r,
         id: uniqueOrderNo,
         orderNumber: uniqueOrderNo,
@@ -1810,30 +1843,35 @@ export default function App() {
         memberPhone: activeMember.phone || r.memberPhone,
         orderType: r.orderType || 'Meal Plan Redemption',
         status: 'Pending',
+        packageOrderId: primaryAlloc?.orderId,
+        packageOrderNumber: primaryAlloc?.orderNumber,
         createdAt: nowIso,
         recipeStandard: r.recipeStandard || 'Standard Chef Recipe',
       };
-    });
+      newTickets.push(ticket);
 
-    const newCreditEntries: MemberAccount['creditsHistory'] = newTickets.map((ticket, idx) => ({
-      id: `cr-${Date.now()}-${idx}`,
-      date: nowIso.split('T')[0],
-      type: 'redeem' as const,
-      amount: -(ticket.quantity || 1),
-      note: `Redeemed ${ticket.quantity || 1}x ${ticket.mealName} for ${ticket.deliveryDate} [#${ticket.orderNumber}]${
-        isFirstOrder && idx === 0
-          ? ` (First meal order · Package validity activated until ${activatedPkg.expiryDate})`
-          : ''
-      }`,
-    }));
+      const allocNote = stepRes.allocations
+        .map((a) => {
+          const refTag = a.orderNumber ? `#${a.orderNumber}` : a.planName;
+          const actTag = a.justActivated
+            ? ` · Activated effective ${a.effectiveDate} until ${a.expiryDate}`
+            : '';
+          return `${refTag}: -${a.deducted} (${a.remainingAfter}/${a.totalMeals} left${actTag})`;
+        })
+        .join(' | ');
+
+      newCreditEntries.push({
+        id: `cr-${Date.now()}-${i}`,
+        date: nowIso.split('T')[0],
+        type: 'redeem' as const,
+        amount: -itemQty,
+        note: `Redeemed ${itemQty}x ${ticket.mealName} for ${ticket.deliveryDate} [#${ticket.orderNumber}]${allocNote ? ` [${allocNote}]` : ''}`,
+      });
+    }
 
     const updatedMember: MemberAccount = {
-      ...activeMember,
+      ...rollingMember,
       updatedAt: nowIso,
-      activePackage: {
-        ...activatedPkg,
-        remainingMeals: Math.max(0, activatedPkg.remainingMeals - totalDeduct),
-      },
       creditsHistory: [...newCreditEntries, ...(activeMember.creditsHistory || [])],
     };
 
@@ -1965,15 +2003,11 @@ export default function App() {
     const autoRevivedCount = reviveCheck.canRevive ? reviveCheck.revivedMeals : 0;
 
     let updatedOrCreatedMember: MemberAccount;
+    const newPlanOrderTotal = totalMealsToAdd + autoRevivedCount;
     if (existingMemberMatch) {
-      const existingUnburned =
-        existingMemberMatch.activePackage && !existingMemberMatch.activePackage.isBurned
-          ? Math.max(0, existingMemberMatch.activePackage.remainingMeals || 0)
-          : 0;
-
-      const newRemaining = existingUnburned + totalMealsToAdd + autoRevivedCount;
-      // Carry forward only unburned remaining meals into the new package total (e.g. 5 balance + 40 add-up = 45/45)
-      const newTotalMeals = newRemaining;
+      const existingUnburned = getMemberPackageOrders(existingMemberMatch)
+        .filter((o) => !o.isBurned && o.remainingMeals > 0)
+        .reduce((sum, o) => sum + o.remainingMeals, 0);
 
       const newCreditsEntries: MemberAccount['creditsHistory'] = [
         {
@@ -1983,7 +2017,7 @@ export default function App() {
           amount: totalMealsToAdd,
           note:
             existingUnburned > 0
-              ? `Ordered add-up package: ${pkg.title} (+${totalMealsToAdd} meals added to ${existingUnburned} balance → ${newRemaining}/${newTotalMeals} meals · ${planValidity} Mon-Fri weekdays validity)`
+              ? `New separate plan order #${customer.orderNumber || 'NEW'}: ${pkg.title} (${newPlanOrderTotal}/${newPlanOrderTotal} meals · kept separate from ${existingUnburned} balance on prior plan · ${planValidity} Mon-Fri weekdays validity upon 1st redemption of this plan)`
               : `Ordered package: ${pkg.title} (${totalMealsToAdd} meals · ${planValidity} Mon-Fri weekdays validity)`,
         },
       ];
@@ -1999,7 +2033,7 @@ export default function App() {
       }
 
       const nowIso = new Date().toISOString();
-      updatedOrCreatedMember = {
+      const baseUpdatedMember: MemberAccount = {
         ...existingMemberMatch,
         memberNumber: existingMemberMatch.memberNumber || normCustomerPhone,
         phone: normCustomerPhone || existingMemberMatch.phone,
@@ -2017,24 +2051,6 @@ export default function App() {
         referredBy:
           existingMemberMatch.referredBy ||
           (matchedReferrer ? getMemberReferralCode(matchedReferrer) : customer.referralCode || undefined),
-        activePackage: {
-          planId: pkg.id,
-          planName: pkg.title,
-          planNameZh: pkg.titleZh,
-          totalMeals: newTotalMeals,
-          remainingMeals: newRemaining,
-          purchasedDate: today,
-          expiryDate: tentativeExpiry,
-          validityDays: planValidity,
-          isActivated: false, // Expiry count starts taking effect on first day of meal ordering
-          firstRedeemedDate: undefined,
-          adminConfirmed: false, // Requires confirmation in Customer Package Orders & Info by admin
-          signupOrderNo: customer.orderNumber,
-          deliverySlot: customer.deliverySlot,
-          autoRevivedMeals: autoRevivedCount > 0 ? autoRevivedCount : undefined,
-          isBurned: false,
-          price: planPrice,
-        },
         lastExpiredPackage: reviveCheck.canRevive && existingMemberMatch.lastExpiredPackage
           ? {
               ...existingMemberMatch.lastExpiredPackage,
@@ -2047,8 +2063,55 @@ export default function App() {
           ...(existingMemberMatch.creditsHistory || []),
         ],
       };
+
+      // Append as a completely separate plan order so prior plan's balance & effective dates remain intact!
+      updatedOrCreatedMember = addSeparatePackageOrderToMember(
+        baseUpdatedMember,
+        {
+          id: `pkg-${(customer.orderNumber || Date.now()).toString().replace(/[^a-zA-Z0-9_-]/g, '')}`,
+          orderNumber: customer.orderNumber,
+          planId: pkg.id,
+          planName: pkg.title,
+          planNameZh: pkg.titleZh,
+          totalMeals: newPlanOrderTotal,
+          remainingMeals: newPlanOrderTotal,
+          purchasedDate: today,
+          effectiveDate: undefined,
+          firstRedeemedDate: undefined,
+          expiryDate: tentativeExpiry,
+          validityDays: planValidity,
+          isActivated: false, // Effective date starts ONLY when the 1st meal from THIS plan order is redeemed
+          adminConfirmed: false, // Requires confirmation in Back Office without blocking any prior confirmed plan
+          deliverySlot: customer.deliverySlot,
+          autoRevivedMeals: autoRevivedCount > 0 ? autoRevivedCount : undefined,
+          isBurned: false,
+          price: planPrice,
+          createdAt: nowIso,
+        },
+        suspendedDates
+      );
     } else {
       const nowIso = new Date().toISOString();
+      const firstOrderEntry = {
+        id: `pkg-${(customer.orderNumber || Date.now()).toString().replace(/[^a-zA-Z0-9_-]/g, '')}`,
+        orderNumber: customer.orderNumber,
+        planId: pkg.id,
+        planName: pkg.title,
+        planNameZh: pkg.titleZh,
+        totalMeals: totalMealsToAdd,
+        remainingMeals: totalMealsToAdd,
+        purchasedDate: today,
+        effectiveDate: undefined,
+        firstRedeemedDate: undefined,
+        expiryDate: tentativeExpiry,
+        validityDays: planValidity,
+        isActivated: false,
+        adminConfirmed: false,
+        deliverySlot: customer.deliverySlot,
+        isBurned: false,
+        price: planPrice,
+        createdAt: nowIso,
+      };
       updatedOrCreatedMember = {
         id: normCustomerPhone || `MEM-${Date.now().toString().slice(-4)}`,
         memberNumber: normCustomerPhone,
@@ -2068,23 +2131,8 @@ export default function App() {
         referredBy: matchedReferrer ? getMemberReferralCode(matchedReferrer) : (customer.referralCode || undefined),
         referralsCount: 0,
         referralBonusMealsEarned: 0,
-        activePackage: {
-          planId: pkg.id,
-          planName: pkg.title,
-          planNameZh: pkg.titleZh,
-          totalMeals: totalMealsToAdd,
-          remainingMeals: totalMealsToAdd,
-          purchasedDate: today,
-          expiryDate: tentativeExpiry,
-          validityDays: planValidity,
-          isActivated: false, // Starts on first day of meal ordering
-          firstRedeemedDate: undefined,
-          adminConfirmed: false, // Requires confirmation in Customer Package Orders & Info by admin
-          signupOrderNo: customer.orderNumber,
-          deliverySlot: customer.deliverySlot,
-          isBurned: false,
-          price: planPrice,
-        },
+        packageOrders: [firstOrderEntry],
+        activePackage: deriveActivePackageSummary([firstOrderEntry], null, suspendedDates),
         creditsHistory: [
           {
             id: `cr-${Date.now()}`,
@@ -2119,29 +2167,47 @@ export default function App() {
       nextMembersList = nextMembersList.map((m) => {
         if (m.id !== referrerId) return m;
 
-        const currentPkg = m.activePackage;
-        const updatedPkg = currentPkg
-          ? {
-              ...currentPkg,
-              totalMeals: currentPkg.totalMeals + 1,
-              remainingMeals: currentPkg.remainingMeals + 1,
-            }
-          : {
+        const existingOrders = getMemberPackageOrders(m);
+        const nowIsoRef = new Date().toISOString();
+        let nextOrders = existingOrders;
+        if (existingOrders.length > 0) {
+          const targetIdx = existingOrders.length - 1;
+          nextOrders = existingOrders.map((o, idx) =>
+            idx === targetIdx
+              ? {
+                  ...o,
+                  totalMeals: o.totalMeals + 1,
+                  remainingMeals: o.remainingMeals + 1,
+                }
+              : o
+          );
+        } else {
+          nextOrders = [
+            {
+              id: `pkg-ref-${Date.now()}`,
               planId: 'referral-bonus-plan',
               planName: 'Referral Reward Meal Credit',
               planNameZh: '好友推荐免费餐券',
               totalMeals: 1,
               remainingMeals: 1,
-              purchasedDate: new Date().toISOString().split('T')[0],
+              purchasedDate: nowIsoRef.split('T')[0],
               expiryDate: new Date(Date.now() + 60 * 86400000).toISOString().split('T')[0],
-            };
+              validityDays: 30,
+              isActivated: false,
+              adminConfirmed: true,
+              isBurned: false,
+              createdAt: nowIsoRef,
+            },
+          ];
+        }
 
         return {
           ...m,
-          updatedAt: new Date().toISOString(),
+          updatedAt: nowIsoRef,
           referralsCount: (m.referralsCount || 0) + 1,
           referralBonusMealsEarned: (m.referralBonusMealsEarned || 0) + 1,
-          activePackage: updatedPkg,
+          packageOrders: sortPackageOrdersFIFO(nextOrders),
+          activePackage: deriveActivePackageSummary(nextOrders, m.activePackage, suspendedDates),
           creditsHistory: [
             {
               id: `cr-ref-${Date.now()}`,
@@ -2345,23 +2411,11 @@ export default function App() {
   };
 
   const handleUpdateMemberCredits = (memberId: string, deltaMeals: number) => {
+    const suspendedDates = siteSettings.disabledDeliveryDates || [];
     setMembers((prev) => {
       const next = prev.map((m) => {
         if (m.id === memberId && m.activePackage) {
-          const nextRemaining = Math.max(0, m.activePackage.remainingMeals + deltaMeals);
-          const nextTotal =
-            deltaMeals > 0
-              ? Math.max(m.activePackage.totalMeals || 0, nextRemaining)
-              : m.activePackage.totalMeals;
-          const updated = {
-            ...m,
-            updatedAt: new Date().toISOString(),
-            activePackage: {
-              ...m.activePackage,
-              totalMeals: nextTotal,
-              remainingMeals: nextRemaining,
-            },
-          };
+          const updated = adjustMemberPackageOrderCredits(m, deltaMeals, suspendedDates);
           if (currentMember?.id === memberId) {
             setCurrentMember(updated);
           }
@@ -2603,38 +2657,31 @@ export default function App() {
     const nextRedemptions = redemptions.filter(
       (r) => r.id !== redemptionId && (!target.orderNumber || r.orderNumber !== target.orderNumber)
     );
+    const suspendedDates = siteSettings.disabledDeliveryDates || [];
     const nextMembers = members.map((m) => {
       if (m.id === target.memberId || m.phone === target.memberPhone) {
-        const currentRemaining = m.activePackage?.remainingMeals || 0;
-        const totalMeals = m.activePackage?.totalMeals || (currentRemaining + refundQty);
-        const cappedRemaining = Math.min(
-          totalMeals + (m.referralBonusMealsEarned || 0),
-          currentRemaining + refundQty
+        const refundRes = refundMealsToPackageOrders(
+          m,
+          refundQty,
+          target.packageOrderId,
+          target.packageOrderNumber,
+          suspendedDates
         );
+        const restoredRefTag = refundRes.restoredOrder?.orderNumber
+          ? ` [Plan #${refundRes.restoredOrder.orderNumber}: ${refundRes.restoredOrder.remainingMeals}/${refundRes.restoredOrder.totalMeals}]`
+          : '';
         const updated: MemberAccount = {
           ...m,
           updatedAt: nowIso,
-          activePackage: m.activePackage
-            ? {
-                ...m.activePackage,
-                remainingMeals: cappedRemaining,
-              }
-            : {
-                planId: 'restored-quota',
-                planName: 'Restored Meal Quota',
-                planNameZh: '已返还餐券配额',
-                totalMeals: totalMeals,
-                remainingMeals: refundQty,
-                purchasedDate: nowIso.split('T')[0],
-                expiryDate: new Date(Date.now() + 60 * 86400000).toISOString().split('T')[0],
-              },
+          packageOrders: refundRes.updatedOrders,
+          activePackage: refundRes.updatedActivePackage,
           creditsHistory: [
             {
               id: `cr-refund-${Date.now()}`,
               date: nowIso.split('T')[0],
               type: 'refund' as const,
               amount: refundQty,
-              note: `Quota Refund: Order #${target.id} (${target.mealName} for ${target.deliveryDate}) cancelled. +${refundQty} meal restored to package balance (New balance: ${balanceAfter} meals).`,
+              note: `Quota Refund: Order #${target.id} (${target.mealName} for ${target.deliveryDate}) cancelled. +${refundQty} meal restored${restoredRefTag} (New total balance: ${refundRes.updatedActivePackage?.remainingMeals ?? balanceAfter} meals).`,
             },
             ...(m.creditsHistory || []),
           ],

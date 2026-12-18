@@ -3,6 +3,7 @@ import {
   MealPlan,
   MealItem,
   MemberAccount,
+  MemberPackageOrder,
   MealRedemption,
   MealDeletionRefundRecord,
   CartItem,
@@ -12,6 +13,11 @@ import {
   normalizeMalaysianPhone,
   getMalaysianPhoneLookupVariants,
 } from './malaysiaPhone';
+import {
+  deriveActivePackageSummary,
+  normalizePackageOrder,
+  sortPackageOrdersFIFO,
+} from './packageOrders';
 import {
   fetchSupabaseSyncKey,
   upsertSupabaseSyncKey,
@@ -645,112 +651,162 @@ export function mergeSingleMember(existing: MemberAccount, incoming: MemberAccou
       ? primary.activePackage
       : secondary.activePackage || null;
 
-  const getCreditEntryTimestamp = (c: MemberAccount['creditsHistory'][0]): number => {
-    if (!c) return 0;
-    const idMatch = String(c.id || '').match(/(\d{13})/);
-    if (idMatch) {
-      return Number(idMatch[1]);
-    }
-    if (c.date) {
-      const t = new Date(c.date).getTime();
-      if (!Number.isNaN(t)) return t;
-    }
-    return 0;
-  };
+  const hasSeparatePackageOrders =
+    (Array.isArray(primary.packageOrders) && primary.packageOrders.length > 0) ||
+    (Array.isArray(secondary.packageOrders) && secondary.packageOrders.length > 0);
 
-  let latestPurchaseTs = 0;
-  for (const c of mergedCreditsList) {
-    if (c && c.type === 'purchase') {
-      const ts = getCreditEntryTimestamp(c);
-      if (ts > latestPurchaseTs) {
-        latestPurchaseTs = ts;
+  let mergedPackageOrders: MemberPackageOrder[] | undefined;
+
+  if (hasSeparatePackageOrders) {
+    const orderMap = new Map<string, MemberPackageOrder>();
+    const findKey = (o: MemberPackageOrder): string => {
+      if (o.id) return o.id;
+      if (o.orderNumber) return `ord-${o.orderNumber}`;
+      return `${o.planId}-${o.purchasedDate}-${o.totalMeals}`;
+    };
+
+    for (const sRaw of secondary.packageOrders || []) {
+      if (!sRaw) continue;
+      const s = normalizePackageOrder(sRaw);
+      orderMap.set(findKey(s), s);
+    }
+
+    for (const pRaw of primary.packageOrders || []) {
+      if (!pRaw) continue;
+      const p = normalizePackageOrder(pRaw);
+      const key = findKey(p);
+      const existingMatch =
+        orderMap.get(key) ||
+        (p.orderNumber
+          ? Array.from(orderMap.values()).find((v) => v.orderNumber && v.orderNumber === p.orderNumber)
+          : undefined);
+
+      if (existingMatch) {
+        const matchKey = findKey(existingMatch);
+        orderMap.delete(matchKey);
+        const mergedOrder = normalizePackageOrder({
+          ...existingMatch,
+          ...p,
+          adminConfirmed: Boolean(p.adminConfirmed || existingMatch.adminConfirmed),
+          adminConfirmedAt: p.adminConfirmedAt || existingMatch.adminConfirmedAt,
+          isActivated: Boolean(p.isActivated || existingMatch.isActivated),
+          firstRedeemedDate: p.firstRedeemedDate || existingMatch.firstRedeemedDate,
+          effectiveDate: p.effectiveDate || p.firstRedeemedDate || existingMatch.effectiveDate || existingMatch.firstRedeemedDate,
+        });
+        orderMap.set(key, mergedOrder);
+      } else {
+        orderMap.set(key, p);
       }
     }
-  }
 
-  // Only count redemptions & refunds that occurred AFTER the most recent package purchase/add-up,
-  // so historical redemptions from prior packages never clamp a newly added balance (e.g. 5 + 40 = 45/45).
-  const creditsSinceLatestPurchase =
-    latestPurchaseTs > 0
-      ? mergedCreditsList.filter((c) => c && getCreditEntryTimestamp(c) > latestPurchaseTs)
-      : mergedCreditsList;
+    mergedPackageOrders = sortPackageOrdersFIFO(Array.from(orderMap.values()));
+    resolvedActivePackage = deriveActivePackageSummary(mergedPackageOrders, resolvedActivePackage);
+  } else {
+    const getCreditEntryTimestamp = (c: MemberAccount['creditsHistory'][0]): number => {
+      if (!c) return 0;
+      const idMatch = String(c.id || '').match(/(\d{13})/);
+      if (idMatch) {
+        return Number(idMatch[1]);
+      }
+      if (c.date) {
+        const t = new Date(c.date).getTime();
+        if (!Number.isNaN(t)) return t;
+      }
+      return 0;
+    };
 
-  const redeemedSincePurchase = creditsSinceLatestPurchase
-    .filter((c) => c && c.type === 'redeem')
-    .reduce((sum, c) => sum + Math.abs(c.amount || 1), 0);
-  const refundedSincePurchase = creditsSinceLatestPurchase
-    .filter((c) => c && (c.type === 'refund' || c.type === 'bonus' || c.type === 'revive'))
-    .reduce((sum, c) => sum + Math.abs(c.amount || 0), 0);
+    let latestPurchaseTs = 0;
+    for (const c of mergedCreditsList) {
+      if (c && c.type === 'purchase') {
+        const ts = getCreditEntryTimestamp(c);
+        if (ts > latestPurchaseTs) {
+          latestPurchaseTs = ts;
+        }
+      }
+    }
 
-  if (existing.activePackage && incoming.activePackage && primary.activePackage && secondary.activePackage) {
-    const isSameOrder =
-      ((existing.activePackage.signupOrderNo &&
-        existing.activePackage.signupOrderNo === incoming.activePackage.signupOrderNo) ||
-        (existing.activePackage.planId === incoming.activePackage.planId &&
-          existing.activePackage.purchasedDate === incoming.activePackage.purchasedDate)) &&
-      existing.activePackage.totalMeals === incoming.activePackage.totalMeals;
+    const creditsSinceLatestPurchase =
+      latestPurchaseTs > 0
+        ? mergedCreditsList.filter((c) => c && getCreditEntryTimestamp(c) > latestPurchaseTs)
+        : mergedCreditsList;
 
-    if (isSameOrder) {
-      const baseTotal = Math.max(
-        primary.activePackage.totalMeals || 0,
-        secondary.activePackage.totalMeals || 0,
-        primary.activePackage.remainingMeals || 0
+    const redeemedSincePurchase = creditsSinceLatestPurchase
+      .filter((c) => c && c.type === 'redeem')
+      .reduce((sum, c) => sum + Math.abs(c.amount || 1), 0);
+    const refundedSincePurchase = creditsSinceLatestPurchase
+      .filter((c) => c && (c.type === 'refund' || c.type === 'bonus' || c.type === 'revive'))
+      .reduce((sum, c) => sum + Math.abs(c.amount || 0), 0);
+
+    if (existing.activePackage && incoming.activePackage && primary.activePackage && secondary.activePackage) {
+      const isSameOrder =
+        ((existing.activePackage.signupOrderNo &&
+          existing.activePackage.signupOrderNo === incoming.activePackage.signupOrderNo) ||
+          (existing.activePackage.planId === incoming.activePackage.planId &&
+            existing.activePackage.purchasedDate === incoming.activePackage.purchasedDate)) &&
+        existing.activePackage.totalMeals === incoming.activePackage.totalMeals;
+
+      if (isSameOrder) {
+        const baseTotal = Math.max(
+          primary.activePackage.totalMeals || 0,
+          secondary.activePackage.totalMeals || 0,
+          primary.activePackage.remainingMeals || 0
+        );
+        const expectedMaxRemaining = Math.max(
+          0,
+          baseTotal + refundedSincePurchase - redeemedSincePurchase
+        );
+        const candidateRemaining =
+          redeemedSincePurchase > 0
+            ? Math.min(primary.activePackage.remainingMeals, expectedMaxRemaining)
+            : primary.activePackage.remainingMeals;
+
+        resolvedActivePackage = {
+          ...secondary.activePackage,
+          ...primary.activePackage,
+          totalMeals: Math.max(baseTotal, candidateRemaining),
+          remainingMeals: candidateRemaining,
+          isActivated: Boolean(
+            primary.activePackage.isActivated ||
+              secondary.activePackage.isActivated ||
+              redeemedSincePurchase > 0
+          ),
+          firstRedeemedDate:
+            primary.activePackage.firstRedeemedDate || secondary.activePackage.firstRedeemedDate,
+          adminConfirmed: Boolean(
+            existing.activePackage.adminConfirmed || incoming.activePackage.adminConfirmed
+          ),
+          adminConfirmedAt:
+            primary.activePackage.adminConfirmedAt || secondary.activePackage.adminConfirmedAt,
+        };
+      }
+    } else if (resolvedActivePackage) {
+      const safeTotal = Math.max(
+        resolvedActivePackage.totalMeals || 0,
+        resolvedActivePackage.remainingMeals || 0
       );
       const expectedMaxRemaining = Math.max(
         0,
-        baseTotal + refundedSincePurchase - redeemedSincePurchase
+        safeTotal + refundedSincePurchase - redeemedSincePurchase
       );
-      const candidateRemaining =
-        redeemedSincePurchase > 0
-          ? Math.min(primary.activePackage.remainingMeals, expectedMaxRemaining)
-          : primary.activePackage.remainingMeals;
-
-      resolvedActivePackage = {
-        ...secondary.activePackage,
-        ...primary.activePackage,
-        totalMeals: Math.max(baseTotal, candidateRemaining),
-        remainingMeals: candidateRemaining,
-        isActivated: Boolean(
-          primary.activePackage.isActivated ||
-            secondary.activePackage.isActivated ||
-            redeemedSincePurchase > 0
-        ),
-        firstRedeemedDate:
-          primary.activePackage.firstRedeemedDate || secondary.activePackage.firstRedeemedDate,
-        adminConfirmed: Boolean(
-          existing.activePackage.adminConfirmed || incoming.activePackage.adminConfirmed
-        ),
-        adminConfirmedAt:
-          primary.activePackage.adminConfirmedAt || secondary.activePackage.adminConfirmedAt,
-      };
+      if (redeemedSincePurchase > 0 && resolvedActivePackage.remainingMeals > expectedMaxRemaining) {
+        resolvedActivePackage = {
+          ...resolvedActivePackage,
+          totalMeals: safeTotal,
+          remainingMeals: expectedMaxRemaining,
+        };
+      }
     }
-  } else if (resolvedActivePackage) {
-    const safeTotal = Math.max(
-      resolvedActivePackage.totalMeals || 0,
-      resolvedActivePackage.remainingMeals || 0
-    );
-    const expectedMaxRemaining = Math.max(
-      0,
-      safeTotal + refundedSincePurchase - redeemedSincePurchase
-    );
-    if (redeemedSincePurchase > 0 && resolvedActivePackage.remainingMeals > expectedMaxRemaining) {
+
+    // Self-heal any legacy package where remainingMeals exceeded totalMeals (e.g. 45/40 -> 45/45)
+    if (
+      resolvedActivePackage &&
+      (resolvedActivePackage.remainingMeals || 0) > (resolvedActivePackage.totalMeals || 0)
+    ) {
       resolvedActivePackage = {
         ...resolvedActivePackage,
-        totalMeals: safeTotal,
-        remainingMeals: expectedMaxRemaining,
+        totalMeals: resolvedActivePackage.remainingMeals,
       };
     }
-  }
-
-  // Self-heal any legacy package where remainingMeals exceeded totalMeals (e.g. 45/40 -> 45/45)
-  if (
-    resolvedActivePackage &&
-    (resolvedActivePackage.remainingMeals || 0) > (resolvedActivePackage.totalMeals || 0)
-  ) {
-    resolvedActivePackage = {
-      ...resolvedActivePackage,
-      totalMeals: resolvedActivePackage.remainingMeals,
-    };
   }
 
   return {
@@ -777,6 +833,7 @@ export function mergeSingleMember(existing: MemberAccount, incoming: MemberAccou
     postalCode2: primary.postalCode2 || secondary.postalCode2,
     registeredAt: secondary.registeredAt || primary.registeredAt || new Date().toISOString(),
     updatedAt: primary.updatedAt || secondary.updatedAt || new Date().toISOString(),
+    ...(mergedPackageOrders ? { packageOrders: mergedPackageOrders } : {}),
     activePackage: resolvedActivePackage,
     creditsHistory: mergedCreditsList,
     officialReceipts:

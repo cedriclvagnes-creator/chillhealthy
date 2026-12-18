@@ -67,9 +67,21 @@ import {
   MealItem,
   MealRedemption,
   MemberAccount,
+  MemberPackageOrder,
   MealDeletionRefundRecord,
   OfficialReceipt,
 } from '../types';
+import {
+  getMemberPackageOrders,
+  getPendingPackageOrders,
+  getPackageOrderStatus,
+  addSeparatePackageOrderToMember,
+  confirmSpecificPackageOrder,
+  deductMealsFromPackageOrdersFIFO,
+  deriveActivePackageSummary,
+  normalizePackageOrder,
+  sortPackageOrdersFIFO,
+} from '../utils/packageOrders';
 import {
   getUpcomingMalaysiaBankHolidays,
   getUpcomingMalaysiaWeekdayBankHolidays,
@@ -692,14 +704,19 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
       createdAt: nowIso,
     };
 
-    const remainingAfter = Math.max(0, targetMember.activePackage.remainingMeals - adminMealQty);
+    const fifoFallback = deductMealsFromPackageOrdersFIFO(
+      targetMember,
+      adminMealQty,
+      adminMealDate,
+      siteSettings.disabledDeliveryDates || [],
+      true
+    );
+    const remainingAfter = fifoFallback.totalRemainingAfter;
     const updatedTargetMember: MemberAccount = {
       ...targetMember,
       updatedAt: nowIso,
-      activePackage: {
-        ...targetMember.activePackage,
-        remainingMeals: remainingAfter,
-      },
+      packageOrders: fifoFallback.updatedOrders,
+      activePackage: fifoFallback.updatedActivePackage,
       creditsHistory: [
         {
           id: `cr-${Date.now()}`,
@@ -782,13 +799,10 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
     const baseMealsToAdd = Number(orderGenTotalMeals) + Number(orderGenBonusMeals || 0);
     const totalMealsToAdd = baseMealsToAdd + autoRevivedCount;
 
-    const currentRemaining =
-      orderGenMember.activePackage && !orderGenMember.activePackage.isBurned
-        ? Math.max(0, orderGenMember.activePackage.remainingMeals || 0)
-        : 0;
-    const newRemaining = currentRemaining + totalMealsToAdd;
-    // Both remaining and total meals reset to carried balance + newly added meals (e.g. 5 + 40 = 45/45)
-    const newTotalMeals = newRemaining;
+    const currentRemaining = getMemberPackageOrders(orderGenMember)
+      .filter((o) => !o.isBurned && o.remainingMeals > 0)
+      .reduce((sum, o) => sum + o.remainingMeals, 0);
+    const newCombinedRemaining = currentRemaining + totalMealsToAdd;
 
     // 1. Create Official Receipt
     let createdReceipt: OfficialReceipt | null = null;
@@ -816,6 +830,11 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
       }
     }
 
+    const generatedOrderNo =
+      orderGenReferenceNo?.trim() ||
+      createdReceipt?.receiptNumber ||
+      generateUniqueOrderNumber('CH');
+
     // Credits history entries
     const newCreditEntries: MemberAccount['creditsHistory'] = [
       {
@@ -823,7 +842,7 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
         date: dateStr,
         type: 'purchase',
         amount: baseMealsToAdd,
-        note: `Order Generated: ${orderGenPlanName} (${orderGenTotalMeals} meals${orderGenBonusMeals > 0 ? ` + ${orderGenBonusMeals} bonus` : ''}${currentRemaining > 0 ? ` + ${currentRemaining} carried balance = ${newRemaining}/${newTotalMeals}` : ''}) · Paid RM ${Number(orderGenPrice).toFixed(2)} [Ref: ${orderGenReferenceNo || 'Verified'}]`,
+        note: `New Separate Plan Order #${generatedOrderNo}: ${orderGenPlanName} (${totalMealsToAdd}/${totalMealsToAdd} meals${orderGenBonusMeals > 0 ? ` incl. ${orderGenBonusMeals} bonus` : ''}${currentRemaining > 0 ? ` · Prior plan balance ${currentRemaining} kept separate · Combined available: ${newCombinedRemaining}` : ''}) · Paid RM ${Number(orderGenPrice).toFixed(2)} [Ref: ${orderGenReferenceNo || 'Verified'}]`,
       },
     ];
 
@@ -837,26 +856,11 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
       });
     }
 
-    // 2. Update Member Account
-    const updatedMember: MemberAccount = {
+    // 2. Append as a SEPARATE plan order so past plan order's remaining balance & effective date stay traceable!
+    const nowIso = now.toISOString();
+    const baseUpdatedMember: MemberAccount = {
       ...orderGenMember,
-      activePackage: {
-        planId: orderGenPlanId || 'custom-plan',
-        planName: orderGenPlanName,
-        planNameZh: orderGenPlanNameZh || orderGenPlanName,
-        totalMeals: newTotalMeals,
-        remainingMeals: newRemaining,
-        purchasedDate: dateStr,
-        expiryDate: calculatedExpiry,
-        validityDays: validityDays,
-        isActivated: false, // Takes effect on first day of meal ordering
-        firstRedeemedDate: undefined,
-        adminConfirmed: orderGenPaymentConfirmed,
-        adminConfirmedAt: orderGenPaymentConfirmed ? now.toISOString() : undefined,
-        autoRevivedMeals: autoRevivedCount > 0 ? autoRevivedCount : undefined,
-        isBurned: false,
-        price: Number(orderGenPrice),
-      },
+      updatedAt: nowIso,
       lastExpiredPackage: reviveCheck.canRevive && orderGenMember.lastExpiredPackage
         ? {
             ...orderGenMember.lastExpiredPackage,
@@ -873,15 +877,41 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
         : orderGenMember.officialReceipts,
     };
 
+    const updatedMember = addSeparatePackageOrderToMember(
+      baseUpdatedMember,
+      {
+        id: `pkg-${generatedOrderNo.replace(/[^a-zA-Z0-9_-]/g, '')}-${Date.now().toString().slice(-4)}`,
+        orderNumber: generatedOrderNo,
+        planId: orderGenPlanId || 'custom-plan',
+        planName: orderGenPlanName,
+        planNameZh: orderGenPlanNameZh || orderGenPlanName,
+        totalMeals: totalMealsToAdd,
+        remainingMeals: totalMealsToAdd,
+        purchasedDate: dateStr,
+        effectiveDate: undefined,
+        firstRedeemedDate: undefined,
+        expiryDate: calculatedExpiry,
+        validityDays: validityDays,
+        isActivated: false, // Effective date starts ONLY when the 1st meal from THIS plan order is redeemed
+        adminConfirmed: orderGenPaymentConfirmed,
+        adminConfirmedAt: orderGenPaymentConfirmed ? nowIso : undefined,
+        autoRevivedMeals: autoRevivedCount > 0 ? autoRevivedCount : undefined,
+        isBurned: false,
+        price: Number(orderGenPrice),
+        createdAt: nowIso,
+      },
+      suspendedDates
+    );
+
     if (onUpdateMemberAccount) {
       onUpdateMemberAccount(updatedMember);
     }
 
     setIsGeneratingPackageOrder(false);
     triggerToast(
-      `✓ Generated ${orderGenPlanName} order for ${orderGenMember.name}! +${totalMealsToAdd} meals added${
-        autoRevivedCount > 0 ? ` (including ${autoRevivedCount} auto-revived)` : ''
-      }.`
+      `✓ Created separate plan order #${generatedOrderNo} (${orderGenPlanName}: ${totalMealsToAdd}/${totalMealsToAdd} meals) for ${orderGenMember.name}!${
+        currentRemaining > 0 ? ` Prior plan balance (${currentRemaining} meals) kept separate.` : ''
+      }`
     );
 
     if (createdReceipt) {
@@ -894,6 +924,15 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
     try {
       const dataToExport = filteredList.map((m, index) => {
         const activePkg = m.activePackage;
+        const orders = getMemberPackageOrders(m);
+        const ordersBreakdown = orders
+          .map((o, idx) => {
+            const eff = o.isActivated && (o.effectiveDate || o.firstRedeemedDate)
+              ? `Eff:${o.effectiveDate || o.firstRedeemedDate}→Exp:${o.expiryDate}`
+              : `Pending 1st meal (${o.validityDays}d)`;
+            return `#${idx + 1} ${o.orderNumber ? `[${o.orderNumber}] ` : ''}${o.planName}: ${o.remainingMeals}/${o.totalMeals} (Bought:${o.purchasedDate}, ${eff})`;
+          })
+          .join(' | ');
         const statusStr = !activePkg
           ? 'No Package'
           : activePkg.remainingMeals > 0
@@ -910,8 +949,11 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
           'Active Package Plan': activePkg ? activePkg.planName : 'None',
           'Total Meals in Plan': activePkg ? activePkg.totalMeals : 0,
           'Remaining Meals Balance': activePkg ? activePkg.remainingMeals : 0,
+          'Separate Plan Orders Count': orders.length,
+          'Separate Plan Orders Trace (Balance & Effective Dates)': ordersBreakdown || 'None',
           'Package Status': statusStr,
           'Plan Purchase Date': activePkg ? activePkg.purchasedDate : '',
+          'Plan Effective Date': activePkg?.firstRedeemedDate || 'Pending 1st Meal',
           'Plan Expiry Date': activePkg ? activePkg.expiryDate : '',
           'Primary Address 1': m.address || '',
           'Area 1': m.area || '',
@@ -6657,10 +6699,38 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                   e.preventDefault();
                   if (!editingMember) return;
 
-                  if (onUpdateMemberAccount) {
-                    onUpdateMemberAccount(editingMember);
+                  const suspended = siteSettings.disabledDeliveryDates || [];
+                  let finalMember: MemberAccount = editingMember;
+                  if (Array.isArray(editingMember.packageOrders) && editingMember.packageOrders.length > 0) {
+                    const cleanOrders = sortPackageOrdersFIFO(
+                      editingMember.packageOrders.map(normalizePackageOrder)
+                    );
+                    finalMember = {
+                      ...editingMember,
+                      packageOrders: cleanOrders,
+                      activePackage: deriveActivePackageSummary(
+                        cleanOrders,
+                        editingMember.activePackage,
+                        suspended
+                      ),
+                    };
+                  } else if (editingMember.activePackage) {
+                    const syncedOrders = getMemberPackageOrders(editingMember);
+                    finalMember = {
+                      ...editingMember,
+                      packageOrders: syncedOrders,
+                      activePackage: deriveActivePackageSummary(
+                        syncedOrders,
+                        editingMember.activePackage,
+                        suspended
+                      ),
+                    };
                   }
-                  triggerToast(`✓ Updated info for ${editingMember.name} successfully!`);
+
+                  if (onUpdateMemberAccount) {
+                    onUpdateMemberAccount(finalMember);
+                  }
+                  triggerToast(`✓ Updated info for ${finalMember.name} successfully!`);
                   setEditingMember(null);
                 };
 
@@ -6673,6 +6743,29 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
 
                   const normPhone = normalizeMalaysianPhone(newMemPhone.trim()) || newMemPhone.trim();
                   const nowIso = new Date().toISOString();
+                  const todayStr = nowIso.split('T')[0];
+                  const initTotal = Number(newMemTotalMeals) || 20;
+                  const initRemaining = Number(newMemRemainingMeals) || initTotal;
+                  const initValidity = getPlanValidityDays(initTotal);
+                  const initOrder: MemberPackageOrder = {
+                    id: `pkg-init-${Date.now()}`,
+                    orderNumber: `REG-${normPhone.slice(-6)}`,
+                    planId: 'custom-plan',
+                    planName: newMemPlanName,
+                    planNameZh: newMemPlanName,
+                    totalMeals: Math.max(initTotal, initRemaining),
+                    remainingMeals: initRemaining,
+                    purchasedDate: todayStr,
+                    effectiveDate: undefined,
+                    firstRedeemedDate: undefined,
+                    expiryDate: calculateMonFriExpiryDate(getTodayStr(), initValidity, siteSettings.disabledDeliveryDates || []),
+                    validityDays: initValidity,
+                    isActivated: false,
+                    adminConfirmed: true,
+                    adminConfirmedAt: nowIso,
+                    isBurned: false,
+                    createdAt: nowIso,
+                  };
 
                   const newAccount: MemberAccount = {
                     id: normPhone,
@@ -6690,24 +6783,14 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                     dietaryPreferences: newMemDietary.trim() || undefined,
                     registeredAt: nowIso,
                     updatedAt: nowIso,
-                    activePackage: {
-                      planId: 'custom-plan',
-                      planName: newMemPlanName,
-                      planNameZh: newMemPlanName,
-                      totalMeals: Number(newMemTotalMeals) || 20,
-                      remainingMeals: Number(newMemRemainingMeals) || 20,
-                      purchasedDate: new Date().toISOString().split('T')[0],
-                      expiryDate: calculateMonFriExpiryDate(getTodayStr(), Number(newMemTotalMeals) >= 30 ? 30 : 20, siteSettings.disabledDeliveryDates || []),
-                      validityDays: Number(newMemTotalMeals) >= 30 ? 30 : Number(newMemTotalMeals) >= 20 ? 20 : 14,
-                      isActivated: false, // Activation based on 1st meal customer ordered, not purchase date
-                      firstRedeemedDate: undefined,
-                    },
+                    packageOrders: [initOrder],
+                    activePackage: deriveActivePackageSummary([initOrder], null, siteSettings.disabledDeliveryDates || []),
                     creditsHistory: [
                       {
                         id: `cred-${Date.now()}`,
-                        date: new Date().toISOString().split('T')[0],
+                        date: todayStr,
                         type: 'purchase',
-                        amount: Number(newMemRemainingMeals) || 20,
+                        amount: initRemaining,
                         note: 'Initial meal package registration',
                       },
                     ],
@@ -6847,12 +6930,22 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                             (cleanRPhone && (m.phone || '').replace(/\D/g, '') === cleanRPhone) ||
                             m.id === r.memberId
                         );
-                        if (matched?.activePackage?.adminConfirmed === true) return false;
+                        if (!matched) return true;
+                        const memberPendingOrders = getPendingPackageOrders(matched);
+                        // If member has a matching pending packageOrder by orderNumber, keep it in queue!
+                        if (r.orderNumber && memberPendingOrders.some((po) => po.orderNumber === r.orderNumber)) {
+                          return true;
+                        }
+                        if (memberPendingOrders.length > 0) return true;
+                        if (matched.activePackage?.adminConfirmed === true) return false;
                         return true;
                       });
 
                       const unconfirmedMembersList = activeMembersList.filter(
-                        (m) => !m.activePackage || m.activePackage.adminConfirmed === false
+                        (m) =>
+                          !m.activePackage ||
+                          m.activePackage.adminConfirmed === false ||
+                          getPendingPackageOrders(m).length > 0
                       );
 
                       const defaultPlan: MealPlan =
@@ -6891,8 +6984,10 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                           })
                           .map((m) => {
                             const cleanMPhone = (m.phone || '').replace(/\D/g, '');
+                            const latestPendingLot = getPendingPackageOrders(m).slice(-1)[0];
                             const selectedPlanId =
                               pendingPlanSelectionByPhone[cleanMPhone] ||
+                              latestPendingLot?.planId ||
                               m.activePackage?.planId ||
                               defaultPlan.id;
                             const chosenPlan =
@@ -6900,23 +6995,23 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
 
                             return {
                               id: `sub-${m.phone}`,
-                              orderNumber: m.activePackage?.signupOrderNo || `REG-${cleanMPhone.slice(-6) || m.id}`,
+                              orderNumber: latestPendingLot?.orderNumber || m.activePackage?.signupOrderNo || `REG-${cleanMPhone.slice(-6) || m.id}`,
                               orderType: 'Package Subscription' as const,
                               memberId: m.id,
                               memberName: m.name,
                               memberPhone: m.phone,
-                              deliveryDate: m.activePackage?.purchasedDate || getTodayStr(),
-                              deliverySlot: m.activePackage?.deliverySlot || 'Lunch (10:00 AM – 2:00 PM)',
+                              deliveryDate: latestPendingLot?.purchasedDate || m.activePackage?.purchasedDate || getTodayStr(),
+                              deliverySlot: latestPendingLot?.deliverySlot || m.activePackage?.deliverySlot || 'Lunch (10:00 AM – 2:00 PM)',
                               deliveryAddress: m.address,
                               area: m.area,
                               postalCode: m.postalCode,
-                              mealId: m.activePackage?.planId || chosenPlan.id,
-                              mealName: m.activePackage?.planName || chosenPlan.title,
-                              mealNameZh: m.activePackage?.planNameZh || chosenPlan.titleZh,
+                              mealId: latestPendingLot?.planId || m.activePackage?.planId || chosenPlan.id,
+                              mealName: latestPendingLot?.planName || m.activePackage?.planName || chosenPlan.title,
+                              mealNameZh: latestPendingLot?.planNameZh || m.activePackage?.planNameZh || chosenPlan.titleZh,
                               mealImage: 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=800&q=80',
                               quantity: 1,
                               status: 'Pending' as const,
-                              createdAt: m.registeredAt || getTodayStr(),
+                              createdAt: latestPendingLot?.createdAt || m.registeredAt || getTodayStr(),
                               autoReplySent: false,
                               adminConfirmed: false,
                             };
@@ -7006,43 +7101,13 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                 const planValidityDays = Number(chosenPlan.validityDays || 30);
 
                                 if (memberToUpdate && onUpdateMemberAccount) {
-                                  const existingPkg = memberToUpdate.activePackage;
                                   const hasCustomPlanChoice = Boolean(pendingPlanSelectionByPhone[cleanPkgPhone]);
-                                  const carriedBalance =
-                                    existingPkg && existingPkg.adminConfirmed !== false && !existingPkg.isBurned
-                                      ? Math.max(0, existingPkg.remainingMeals || 0)
-                                      : 0;
-                                  const nextMealsCount = carriedBalance + planTotalMeals;
-                                  const existingSafeRemaining = existingPkg ? Math.max(0, existingPkg.remainingMeals || 0) : 0;
-                                  const existingSafeTotal = existingPkg
-                                    ? Math.max(existingPkg.totalMeals || 0, existingSafeRemaining)
-                                    : 0;
-                                  const updated = {
-                                    ...memberToUpdate,
-                                    activePackage: existingPkg && !hasCustomPlanChoice ? {
-                                      ...existingPkg,
-                                      totalMeals: existingSafeTotal,
-                                      remainingMeals: existingSafeRemaining,
-                                      adminConfirmed: true,
-                                      adminConfirmedAt: new Date().toISOString(),
-                                    } : {
-                                      planId: chosenPlan.id,
-                                      planName: chosenPlan.title,
-                                      planNameZh: chosenPlan.titleZh,
-                                      totalMeals: nextMealsCount,
-                                      remainingMeals: nextMealsCount,
-                                      purchasedDate: existingPkg?.purchasedDate || pkgOrder.deliveryDate || getTodayStr(),
-                                      expiryDate: existingPkg?.expiryDate || '',
-                                      validityDays: planValidityDays,
-                                      isActivated: existingPkg?.isActivated || false,
-                                      adminConfirmed: true,
-                                      adminConfirmedAt: new Date().toISOString(),
-                                      signupOrderNo: orderNo,
-                                      deliverySlot: existingPkg?.deliverySlot || pkgOrder.deliverySlot || 'Lunch (10:00 AM – 2:00 PM)',
-                                      isBurned: false,
-                                      price: Number(chosenPlan.totalPrice || 398),
-                                    },
-                                  };
+                                  const updated = confirmSpecificPackageOrder(
+                                    memberToUpdate,
+                                    orderNo,
+                                    hasCustomPlanChoice || !memberToUpdate.activePackage ? chosenPlan : undefined,
+                                    siteSettings.disabledDeliveryDates || []
+                                  );
                                   onUpdateMemberAccount(updated);
                                 }
                                 if (onUpdateRedemptionOrder && !String(pkgOrder.id || '').startsWith('sub-')) {
@@ -7324,6 +7389,11 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                     <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 lg:gap-5">
                       {filteredMembers.map((mem) => {
                         const isPassRevealed = revealedMemberPasswords[mem.id] || false;
+                        const memberOrders = getMemberPackageOrders(mem);
+                        const suspendedDates = siteSettings.disabledDeliveryDates || [];
+                        const openOrders = memberOrders.filter(
+                          (o) => !o.isBurned && o.remainingMeals > 0
+                        );
                         const remaining = mem.activePackage?.remainingMeals || 0;
                         const total = mem.activePackage?.totalMeals || 0;
 
@@ -7353,10 +7423,23 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                 </div>
 
                                 <div className="text-right">
-                                  <span className="text-xs text-stone-400 block text-[10px]">Meal Balance</span>
-                                  <span className="font-heading font-black text-emerald-800 text-base">
-                                    {remaining} / {total}
+                                  <span className="text-xs text-stone-400 block text-[10px]">
+                                    {openOrders.length > 1 ? 'Total Available' : 'Meal Balance'}
                                   </span>
+                                  {openOrders.length > 1 ? (
+                                    <div>
+                                      <span className="font-heading font-black text-emerald-800 text-base">
+                                        {remaining} Meals
+                                      </span>
+                                      <span className="block text-[10px] font-bold text-emerald-700">
+                                        {openOrders.length} Plans ({openOrders.map((o) => o.remainingMeals).join(' + ')})
+                                      </span>
+                                    </div>
+                                  ) : (
+                                    <span className="font-heading font-black text-emerald-800 text-base">
+                                      {remaining} / {total}
+                                    </span>
+                                  )}
                                 </div>
                               </div>
 
@@ -7379,80 +7462,194 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                 </button>
                               </div>
 
-                              {/* Package Info Card */}
+                              {/* Separate Plan Orders Card (FIFO Traceability: Remaining Balance & Effective Date per Purchase) */}
                               {(() => {
-                                const expiryInfo = getEffectivePackageExpiry(mem.activePackage, siteSettings.disabledDeliveryDates || []);
                                 return (
-                                  <div className="bg-emerald-50/50 p-3 rounded-2xl border border-emerald-100 text-xs space-y-1.5">
+                                  <div className="bg-emerald-50/50 p-3 rounded-2xl border border-emerald-100 text-xs space-y-2">
                                     <div className="flex justify-between items-center text-stone-700">
-                                      <span className="font-medium text-stone-500">Subscribed Plan:</span>
-                                      <span className="font-bold text-emerald-950 text-right">
-                                        {mem.activePackage ? mem.activePackage.planName : 'No Active Plan'}
+                                      <span className="font-bold text-stone-600 text-[11px] flex items-center gap-1">
+                                        <Layers className="w-3.5 h-3.5 text-emerald-700" />
+                                        <span>
+                                          {memberOrders.length > 1
+                                            ? language === 'en'
+                                              ? `Separate Plan Orders (${memberOrders.length} Purchases · FIFO)`
+                                              : `分单套餐追踪（共 ${memberOrders.length} 笔订单 · 先进先出）`
+                                            : language === 'en'
+                                            ? 'Subscribed Plan Order'
+                                            : '当前订阅套餐'}
+                                        </span>
                                       </span>
+                                      {memberOrders.length > 1 && (
+                                        <span className="text-[10px] font-bold text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded-full">
+                                          FIFO Trace
+                                        </span>
+                                      )}
                                     </div>
-                                    {mem.activePackage ? (
-                                      <div className="space-y-1 pt-1 border-t border-emerald-100 text-[11px]">
-                                        <div className="flex justify-between items-center text-stone-500">
-                                          <span>Purchased: {mem.activePackage.purchasedDate || 'Recent'}</span>
-                                          <span className={`font-semibold ${expiryInfo.isExpired ? 'text-red-600' : 'text-emerald-700'}`}>
-                                            {expiryInfo.statusLabelEn}
-                                          </span>
-                                        </div>
-                                        {mem.activePackage.specialCaseExtension && (
-                                          <div className="text-[10px] text-amber-900 font-extrabold bg-amber-100 border border-amber-300 px-2 py-1 rounded-lg flex items-center gap-1.5 shadow-2xs">
-                                            <Sparkles className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                                            <span>
-                                              {language === 'en' ? 'Special Case Active' : '管理员特批顺延生效中'}: {mem.activePackage.specialCaseAdjustedExpiryDate || mem.activePackage.expiryDate}
-                                              {mem.activePackage.specialCaseNotes ? ` (${mem.activePackage.specialCaseNotes})` : ''}
-                                            </span>
-                                          </div>
-                                        )}
-                                        {mem.activePackage.autoRevivedMeals ? (
-                                          <div className="text-[10px] text-amber-700 font-bold bg-amber-100/70 px-2 py-0.5 rounded-md">
-                                            🎉 Includes {mem.activePackage.autoRevivedMeals} auto-revived meals from expired plan
-                                          </div>
-                                        ) : null}
 
-                                        {mem.activePackage.adminConfirmed === false && (
-                                          <div className="mt-2 p-2 rounded-xl bg-amber-100 border border-amber-300 text-amber-950 text-[11px] space-y-1.5">
-                                            <div className="flex items-center justify-between">
-                                              <span className="font-bold flex items-center gap-1 text-amber-900">
-                                                <Clock className="w-3.5 h-3.5 text-amber-700 animate-spin" />
-                                                <span>Pending Admin Confirmation</span>
-                                              </span>
-                                              {mem.activePackage.signupOrderNo && (
-                                                <span className="font-mono font-bold text-[10px] bg-white px-1.5 py-0.2 rounded">
-                                                  #{mem.activePackage.signupOrderNo}
+                                    {memberOrders.length > 0 ? (
+                                      <div className="space-y-2">
+                                        {memberOrders.map((order, orderIdx) => {
+                                          const orderExpiry = getEffectivePackageExpiry(order, suspendedDates);
+                                          const status = getPackageOrderStatus(order, suspendedDates);
+                                          const effDate = order.effectiveDate || order.firstRedeemedDate;
+                                          const isOldestOpen =
+                                            openOrders.length > 0 && openOrders[0].id === order.id;
+
+                                          const statusBadge =
+                                            status === 'pending'
+                                              ? {
+                                                  label: language === 'en' ? 'Pending Confirm' : '待后台确认',
+                                                  cls: 'bg-amber-100 text-amber-900 border-amber-300',
+                                                }
+                                              : status === 'active'
+                                              ? {
+                                                  label: isOldestOpen
+                                                    ? language === 'en'
+                                                      ? 'Active · Consuming'
+                                                      : '生效中 · 优先扣餐'
+                                                    : language === 'en'
+                                                    ? 'Active'
+                                                    : '生效中',
+                                                  cls: 'bg-emerald-100 text-emerald-900 border-emerald-300',
+                                                }
+                                              : status === 'queued'
+                                              ? {
+                                                  label: language === 'en' ? 'Queued · New Plan' : '已确认 · 排队待生效',
+                                                  cls: 'bg-sky-100 text-sky-900 border-sky-300',
+                                                }
+                                              : status === 'completed'
+                                              ? {
+                                                  label: language === 'en' ? 'Completed (0 left)' : '已用完',
+                                                  cls: 'bg-stone-200 text-stone-700 border-stone-300',
+                                                }
+                                              : {
+                                                  label: language === 'en' ? 'Expired' : '已到期',
+                                                  cls: 'bg-red-100 text-red-800 border-red-300',
+                                                };
+
+                                          return (
+                                            <div
+                                              key={order.id}
+                                              className={`p-2.5 rounded-xl border text-[11px] space-y-1.5 ${
+                                                status === 'pending'
+                                                  ? 'bg-amber-50/90 border-amber-300'
+                                                  : status === 'completed' || status === 'expired'
+                                                  ? 'bg-stone-50/80 border-stone-200 opacity-85'
+                                                  : 'bg-white border-emerald-200 shadow-2xs'
+                                              }`}
+                                            >
+                                              <div className="flex items-start justify-between gap-2">
+                                                <div className="min-w-0">
+                                                  <div className="flex flex-wrap items-center gap-1">
+                                                    <span className="font-mono font-black text-[10px] text-stone-500">
+                                                      #{orderIdx + 1}
+                                                    </span>
+                                                    <span className="font-bold text-stone-900 truncate">
+                                                      {order.planName}
+                                                    </span>
+                                                    {order.orderNumber && (
+                                                      <span className="font-mono text-[9px] font-bold bg-stone-100 text-stone-700 px-1.5 py-0.5 rounded border border-stone-200">
+                                                        {order.orderNumber}
+                                                      </span>
+                                                    )}
+                                                  </div>
+                                                  <span
+                                                    className={`inline-block mt-1 text-[9px] font-extrabold px-1.5 py-0.5 rounded-md border ${statusBadge.cls}`}
+                                                  >
+                                                    {statusBadge.label}
+                                                  </span>
+                                                </div>
+                                                <div className="text-right shrink-0">
+                                                  <span className="text-[9px] text-stone-400 block leading-none">
+                                                    Balance
+                                                  </span>
+                                                  <span className="font-heading font-black text-sm text-emerald-900">
+                                                    {order.remainingMeals} / {order.totalMeals}
+                                                  </span>
+                                                </div>
+                                              </div>
+
+                                              <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 pt-1 border-t border-stone-100 text-[10px] text-stone-600">
+                                                <span>
+                                                  Purchased:{' '}
+                                                  <strong className="text-stone-800">
+                                                    {order.purchasedDate || 'Recent'}
+                                                  </strong>
                                                 </span>
+                                                <span className="text-right">
+                                                  Effective:{' '}
+                                                  <strong
+                                                    className={
+                                                      effDate ? 'text-emerald-800' : 'text-amber-700'
+                                                    }
+                                                  >
+                                                    {effDate || 'Pending 1st meal'}
+                                                  </strong>
+                                                </span>
+                                                <span className="col-span-2 flex items-center justify-between">
+                                                  <span>
+                                                    Validity: <strong>{order.validityDays} workdays</strong>
+                                                  </span>
+                                                  <span
+                                                    className={`font-semibold ${
+                                                      orderExpiry.isExpired
+                                                        ? 'text-red-600'
+                                                        : 'text-emerald-700'
+                                                    }`}
+                                                  >
+                                                    {orderExpiry.isActivated
+                                                      ? `Expires: ${orderExpiry.effectiveExpiryDate}`
+                                                      : `Starts on 1st redemption`}
+                                                  </span>
+                                                </span>
+                                              </div>
+
+                                              {order.specialCaseExtension && (
+                                                <div className="text-[10px] text-amber-900 font-extrabold bg-amber-100 border border-amber-300 px-2 py-1 rounded-lg flex items-center gap-1.5">
+                                                  <Sparkles className="w-3 h-3 text-amber-600 shrink-0" />
+                                                  <span>
+                                                    Special Case: {order.specialCaseAdjustedExpiryDate || order.expiryDate}
+                                                    {order.specialCaseNotes ? ` (${order.specialCaseNotes})` : ''}
+                                                  </span>
+                                                </div>
+                                              )}
+
+                                              {order.autoRevivedMeals ? (
+                                                <div className="text-[10px] text-amber-700 font-bold bg-amber-100/70 px-2 py-0.5 rounded-md">
+                                                  🎉 Includes {order.autoRevivedMeals} auto-revived meals
+                                                </div>
+                                              ) : null}
+
+                                              {order.adminConfirmed === false && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                    if (onUpdateMemberAccount) {
+                                                      const updated = confirmSpecificPackageOrder(
+                                                        mem,
+                                                        order.orderNumber || order.id,
+                                                        undefined,
+                                                        suspendedDates
+                                                      );
+                                                      onUpdateMemberAccount(updated);
+                                                    }
+                                                    triggerToast(
+                                                      `✓ Confirmed plan order #${orderIdx + 1} (${order.planName}) for ${mem.name}!`
+                                                    );
+                                                  }}
+                                                  className="w-full py-1.5 px-2 bg-emerald-700 hover:bg-emerald-800 text-white font-extrabold text-[10px] rounded-lg shadow-xs flex items-center justify-center gap-1 cursor-pointer"
+                                                >
+                                                  <CheckCircle className="w-3 h-3" />
+                                                  <span>
+                                                    {language === 'en'
+                                                      ? `Confirm Plan Order #${orderIdx + 1} (${order.totalMeals} Meals)`
+                                                      : `确认开通第 ${orderIdx + 1} 笔套餐 (${order.totalMeals} 餐)`}
+                                                  </span>
+                                                </button>
                                               )}
                                             </div>
-                                            <button
-                                              type="button"
-                                              onClick={() => {
-                                                if (onUpdateMemberAccount) {
-                                                  const safeRemaining = Math.max(0, mem.activePackage!.remainingMeals || 0);
-                                                  const safeTotal = Math.max(mem.activePackage!.totalMeals || 0, safeRemaining);
-                                                  const updated = {
-                                                    ...mem,
-                                                    activePackage: {
-                                                      ...mem.activePackage!,
-                                                      totalMeals: safeTotal,
-                                                      remainingMeals: safeRemaining,
-                                                      adminConfirmed: true,
-                                                      adminConfirmedAt: new Date().toISOString(),
-                                                    },
-                                                  };
-                                                  onUpdateMemberAccount(updated);
-                                                }
-                                                triggerToast(`✓ Confirmed & Activated package for ${mem.name}!`);
-                                              }}
-                                              className="w-full py-1.5 px-2 bg-emerald-700 hover:bg-emerald-800 text-white font-extrabold text-[10px] rounded-lg shadow-xs flex items-center justify-center gap-1 cursor-pointer"
-                                            >
-                                              <CheckCircle className="w-3 h-3" />
-                                              <span>{language === 'en' ? 'Confirm & Allow Meal Redemption' : '确认开通配套 (开通选餐权限)'}</span>
-                                            </button>
-                                          </div>
-                                        )}
+                                          );
+                                        })}
                                       </div>
                                     ) : (
                                       <div className="mt-2 p-2.5 rounded-xl bg-amber-100/90 border border-amber-300 text-amber-950 text-[11px] space-y-2">
@@ -7500,9 +7697,12 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                               const planMeals = Number(chosen?.mealsTotal || 20);
                                               const planValidity = Number(chosen?.validityDays || 30);
                                               const planPrice = Number(chosen?.totalPrice || 398);
-                                              const updated = {
-                                                ...mem,
-                                                activePackage: {
+                                              const nowIsoAssign = new Date().toISOString();
+                                              const updated = addSeparatePackageOrderToMember(
+                                                mem,
+                                                {
+                                                  id: `pkg-reg-${cleanP.slice(-6) || mem.id}-${Date.now().toString().slice(-4)}`,
+                                                  orderNumber: `REG-${cleanP.slice(-6) || mem.id}`,
                                                   planId: chosen?.id || 'duo-2-person',
                                                   planName: planTitle,
                                                   planNameZh: planTitleZh,
@@ -7513,13 +7713,14 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                                   validityDays: planValidity,
                                                   isActivated: false,
                                                   adminConfirmed: true,
-                                                  adminConfirmedAt: new Date().toISOString(),
-                                                  signupOrderNo: `REG-${cleanP.slice(-6) || mem.id}`,
+                                                  adminConfirmedAt: nowIsoAssign,
                                                   deliverySlot: 'Lunch (10:00 AM – 2:00 PM)',
                                                   isBurned: false,
                                                   price: planPrice,
+                                                  createdAt: nowIsoAssign,
                                                 },
-                                              };
+                                                suspendedDates
+                                              );
                                               onUpdateMemberAccount(updated);
                                               triggerToast(`✓ Confirmed & Activated ${planTitle} for ${mem.name}!`);
                                             }
@@ -7850,11 +8051,333 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                               </div>
                             </div>
 
-                            {/* Section 2: Meal Package Credits & Balance */}
-                            <div className="space-y-3 bg-emerald-50/60 p-4 rounded-2xl border border-emerald-200">
+                            {/* Section 2: Separate Plan Orders Ledger (Per-Purchase Trace & Edit) */}
+                            {(() => {
+                              const editOrders = getMemberPackageOrders(editingMember);
+                              const updateOrderAt = (idx: number, patch: Partial<MemberPackageOrder>) => {
+                                const suspended = siteSettings.disabledDeliveryDates || [];
+                                const nextOrders = editOrders.map((o, i) => {
+                                  if (i !== idx) return o;
+                                  const merged = normalizePackageOrder({ ...o, ...patch });
+                                  return merged;
+                                });
+                                setEditingMember({
+                                  ...editingMember,
+                                  packageOrders: nextOrders,
+                                  activePackage: deriveActivePackageSummary(
+                                    nextOrders,
+                                    editingMember.activePackage,
+                                    suspended
+                                  ),
+                                });
+                              };
+                              const removeOrderAt = (idx: number) => {
+                                const suspended = siteSettings.disabledDeliveryDates || [];
+                                const nextOrders = editOrders.filter((_, i) => i !== idx);
+                                setEditingMember({
+                                  ...editingMember,
+                                  packageOrders: nextOrders,
+                                  activePackage:
+                                    nextOrders.length > 0
+                                      ? deriveActivePackageSummary(
+                                          nextOrders,
+                                          editingMember.activePackage,
+                                          suspended
+                                        )
+                                      : null,
+                                });
+                              };
+                              const addBlankSeparateOrder = () => {
+                                const suspended = siteSettings.disabledDeliveryDates || [];
+                                const todayStr = getTodayStr();
+                                const nowIsoAdd = new Date().toISOString();
+                                const newOrd: MemberPackageOrder = {
+                                  id: `pkg-manual-${Date.now()}`,
+                                  orderNumber: generateUniqueOrderNumber('CH'),
+                                  planId: 'plan-20-day-transformation',
+                                  planName: '20-Day Lifestyle Transformation',
+                                  planNameZh: '20天健康生活蜕变月度计划（单人）',
+                                  totalMeals: 20,
+                                  remainingMeals: 20,
+                                  purchasedDate: todayStr,
+                                  effectiveDate: undefined,
+                                  firstRedeemedDate: undefined,
+                                  expiryDate: calculateMonFriExpiryDate(todayStr, 30, suspended),
+                                  validityDays: 30,
+                                  isActivated: false,
+                                  adminConfirmed: true,
+                                  adminConfirmedAt: nowIsoAdd,
+                                  isBurned: false,
+                                  createdAt: nowIsoAdd,
+                                };
+                                const nextOrders = sortPackageOrdersFIFO([...editOrders, newOrd]);
+                                setEditingMember({
+                                  ...editingMember,
+                                  packageOrders: nextOrders,
+                                  activePackage: deriveActivePackageSummary(
+                                    nextOrders,
+                                    editingMember.activePackage,
+                                    suspended
+                                  ),
+                                });
+                              };
+
+                              return (
+                                <div className="space-y-3 bg-emerald-50/60 p-4 rounded-2xl border border-emerald-200">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <h5 className="font-bold text-emerald-950 text-xs flex items-center gap-1.5">
+                                      <Layers className="w-3.5 h-3.5 text-emerald-700" />
+                                      <span>
+                                        Separate Plan Orders Ledger ({editOrders.length}{' '}
+                                        {editOrders.length === 1 ? 'Purchase' : 'Purchases'} · FIFO Order)
+                                      </span>
+                                    </h5>
+                                    <button
+                                      type="button"
+                                      onClick={addBlankSeparateOrder}
+                                      className="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-[10px] flex items-center gap-1 cursor-pointer"
+                                    >
+                                      <Plus className="w-3 h-3" />
+                                      <span>Add Separate Plan Order</span>
+                                    </button>
+                                  </div>
+
+                                  <p className="text-[11px] text-emerald-900/80">
+                                    Each plan purchase is tracked separately with its own remaining balance, effective date (1st meal date), and expiry date. Redemptions automatically deduct from the oldest active plan first.
+                                  </p>
+
+                                  {editOrders.length > 0 && (
+                                    <div className="space-y-3">
+                                      {editOrders.map((ord, idx) => (
+                                        <div
+                                          key={ord.id}
+                                          className="p-3 bg-white rounded-xl border border-emerald-200/90 space-y-2.5 shadow-2xs"
+                                        >
+                                          <div className="flex items-center justify-between gap-2 border-b border-stone-100 pb-2">
+                                            <span className="font-extrabold text-emerald-950 text-xs">
+                                              Plan Order #{idx + 1}{' '}
+                                              {ord.orderNumber ? `(${ord.orderNumber})` : ''}
+                                            </span>
+                                            <div className="flex items-center gap-2">
+                                              <span className="font-heading font-black text-xs text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200">
+                                                {ord.remainingMeals} / {ord.totalMeals} Left
+                                              </span>
+                                              {editOrders.length > 1 && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => removeOrderAt(idx)}
+                                                  className="p-1 text-red-500 hover:bg-red-50 rounded-md cursor-pointer"
+                                                  title="Remove this plan order"
+                                                >
+                                                  <Trash2 className="w-3.5 h-3.5" />
+                                                </button>
+                                              )}
+                                            </div>
+                                          </div>
+
+                                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                                            <div className="sm:col-span-2">
+                                              <label className="font-bold text-stone-600 block mb-0.5 text-[10px]">
+                                                Plan Name
+                                              </label>
+                                              <input
+                                                type="text"
+                                                value={ord.planName}
+                                                onChange={(e) =>
+                                                  updateOrderAt(idx, {
+                                                    planName: e.target.value,
+                                                    planNameZh: e.target.value,
+                                                  })
+                                                }
+                                                className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white text-xs font-semibold"
+                                              />
+                                            </div>
+
+                                            <div>
+                                              <label className="font-bold text-stone-600 block mb-0.5 text-[10px]">
+                                                Remaining Meals *
+                                              </label>
+                                              <input
+                                                type="number"
+                                                min="0"
+                                                value={ord.remainingMeals}
+                                                onChange={(e) => {
+                                                  const v = Math.max(0, parseInt(e.target.value) || 0);
+                                                  updateOrderAt(idx, {
+                                                    remainingMeals: v,
+                                                    totalMeals: Math.max(ord.totalMeals, v),
+                                                  });
+                                                }}
+                                                className="w-full px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50/40 font-black text-emerald-950 text-xs"
+                                              />
+                                            </div>
+
+                                            <div>
+                                              <label className="font-bold text-stone-600 block mb-0.5 text-[10px]">
+                                                Total Meals *
+                                              </label>
+                                              <input
+                                                type="number"
+                                                min="1"
+                                                value={ord.totalMeals}
+                                                onChange={(e) =>
+                                                  updateOrderAt(idx, {
+                                                    totalMeals: Math.max(1, parseInt(e.target.value) || 1),
+                                                  })
+                                                }
+                                                className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white text-xs"
+                                              />
+                                            </div>
+
+                                            <div>
+                                              <label className="font-bold text-stone-600 block mb-0.5 text-[10px]">
+                                                Purchase Date
+                                              </label>
+                                              <input
+                                                type="date"
+                                                value={ord.purchasedDate || ''}
+                                                onChange={(e) =>
+                                                  updateOrderAt(idx, { purchasedDate: e.target.value })
+                                                }
+                                                className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white text-xs"
+                                              />
+                                            </div>
+
+                                            <div>
+                                              <label className="font-bold text-emerald-800 block mb-0.5 text-[10px]">
+                                                Effective Date (1st Meal)
+                                              </label>
+                                              <input
+                                                type="date"
+                                                value={ord.effectiveDate || ord.firstRedeemedDate || ''}
+                                                onChange={(e) => {
+                                                  const eff = e.target.value || undefined;
+                                                  const vDays = ord.validityDays || 30;
+                                                  const nextExp = eff
+                                                    ? calculateMonFriExpiryDate(
+                                                        eff,
+                                                        vDays,
+                                                        siteSettings.disabledDeliveryDates || []
+                                                      )
+                                                    : ord.expiryDate;
+                                                  updateOrderAt(idx, {
+                                                    effectiveDate: eff,
+                                                    firstRedeemedDate: eff,
+                                                    isActivated: Boolean(eff),
+                                                    expiryDate: nextExp,
+                                                  });
+                                                }}
+                                                className="w-full px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-white text-xs font-semibold"
+                                              />
+                                            </div>
+
+                                            <div>
+                                              <label className="font-bold text-stone-600 block mb-0.5 text-[10px]">
+                                                Validity (Workdays)
+                                              </label>
+                                              <input
+                                                type="number"
+                                                min="1"
+                                                value={ord.validityDays || 30}
+                                                onChange={(e) => {
+                                                  const vDays = Math.max(1, parseInt(e.target.value) || 1);
+                                                  const baseStart =
+                                                    ord.effectiveDate ||
+                                                    ord.firstRedeemedDate ||
+                                                    ord.purchasedDate ||
+                                                    getTodayStr();
+                                                  updateOrderAt(idx, {
+                                                    validityDays: vDays,
+                                                    expiryDate: calculateMonFriExpiryDate(
+                                                      baseStart,
+                                                      vDays,
+                                                      siteSettings.disabledDeliveryDates || []
+                                                    ),
+                                                  });
+                                                }}
+                                                className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white text-xs"
+                                              />
+                                            </div>
+
+                                            <div>
+                                              <label className="font-bold text-stone-600 block mb-0.5 text-[10px]">
+                                                Expiry Date
+                                              </label>
+                                              <input
+                                                type="date"
+                                                value={ord.expiryDate || ''}
+                                                onChange={(e) =>
+                                                  updateOrderAt(idx, { expiryDate: e.target.value })
+                                                }
+                                                className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white text-xs"
+                                              />
+                                            </div>
+                                          </div>
+
+                                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[10px]">
+                                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                                              <input
+                                                type="checkbox"
+                                                checked={ord.adminConfirmed !== false}
+                                                onChange={(e) =>
+                                                  updateOrderAt(idx, {
+                                                    adminConfirmed: e.target.checked,
+                                                    adminConfirmedAt: e.target.checked
+                                                      ? ord.adminConfirmedAt || new Date().toISOString()
+                                                      : undefined,
+                                                  })
+                                                }
+                                                className="w-3.5 h-3.5 rounded text-emerald-600"
+                                              />
+                                              <span className="font-bold text-stone-700">
+                                                Admin Confirmed
+                                              </span>
+                                            </label>
+
+                                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                                              <input
+                                                type="checkbox"
+                                                checked={Boolean(ord.isActivated)}
+                                                onChange={(e) => {
+                                                  const act = e.target.checked;
+                                                  const eff = act
+                                                    ? ord.effectiveDate || ord.firstRedeemedDate || getTodayStr()
+                                                    : undefined;
+                                                  const nextExp = act
+                                                    ? calculateMonFriExpiryDate(
+                                                        eff!,
+                                                        ord.validityDays || 30,
+                                                        siteSettings.disabledDeliveryDates || []
+                                                      )
+                                                    : ord.expiryDate;
+                                                  updateOrderAt(idx, {
+                                                    isActivated: act,
+                                                    effectiveDate: eff,
+                                                    firstRedeemedDate: eff,
+                                                    expiryDate: nextExp,
+                                                    isBurned: false,
+                                                  });
+                                                }}
+                                                className="w-3.5 h-3.5 rounded text-emerald-600"
+                                              />
+                                              <span className="font-bold text-stone-700">
+                                                Activated ({ord.effectiveDate || ord.firstRedeemedDate || 'Pending 1st meal'})
+                                              </span>
+                                            </label>
+                                          </div>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })()}
+
+                            {/* Section 2B: Primary Active Package Summary & Special Case Override */}
+                            <div className="space-y-3 bg-emerald-50/40 p-4 rounded-2xl border border-emerald-200/80">
                               <h5 className="font-bold text-emerald-950 text-xs flex items-center gap-1.5">
                                 <Package className="w-3.5 h-3.5 text-emerald-700" />
-                                <span>Meal Package Subscription & Remaining Balance</span>
+                                <span>Active Plan Summary & Special Case Extension</span>
                               </h5>
 
                               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -8757,17 +9280,19 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
 
                       <div className="p-3.5 bg-emerald-950 text-white rounded-2xl flex flex-wrap items-center justify-between gap-3 text-xs">
                         <div>
-                          <span className="text-emerald-400 block text-[11px] font-bold">ORDER SUMMARY</span>
+                          <span className="text-emerald-400 block text-[11px] font-bold">
+                            SEPARATE PLAN ORDER SUMMARY (FIFO)
+                          </span>
                           <span className="font-extrabold text-white text-sm">
                             {orderGenMember?.name || 'Selected Customer'} · {orderGenPlanName}
                           </span>
                           <p className="text-emerald-200 text-[11px] mt-0.5">
                             {curRemaining > 0
-                              ? `Current ${curRemaining} + Adding ${baseToAdd}${autoRevivedCount > 0 ? ` + ${autoRevivedCount} auto-revived` : ''} = ${finalBalance}/${finalBalance} meals`
-                              : `Adding +${baseToAdd} meals ${autoRevivedCount > 0 ? `+ ${autoRevivedCount} auto-revived = +${grandToAdd} meals` : ''} (Total new balance: ${finalBalance}/${finalBalance} meals)`}
+                              ? `New Separate Plan Order: ${grandToAdd}/${grandToAdd} meals · Prior plan balance (${curRemaining} meals) stays separate with its own effective & expiry dates (Combined available: ${finalBalance} meals)`
+                              : `New Plan Order: ${grandToAdd}/${grandToAdd} meals${autoRevivedCount > 0 ? ` (incl. ${autoRevivedCount} auto-revived)` : ''}`}
                           </p>
                           <span className="text-[10px] text-emerald-300/80 block mt-1">
-                            📅 Validity: {validityDays} Mon–Fri weekdays from 1st meal order (extended for public holidays & kitchen off-days)
+                            📅 Validity: {validityDays} Mon–Fri weekdays starting ONLY when the 1st meal from THIS new plan order is redeemed
                           </span>
                         </div>
                         <div className="text-right">
