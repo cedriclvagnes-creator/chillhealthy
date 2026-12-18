@@ -347,6 +347,7 @@ export interface MealRedemption {
   status: 'Pending' | 'Confirmed' | 'Prepping in Kitchen' | 'Out for Delivery' | 'Delivered' | 'Cancelled';
   dietaryNotes?: string;
   createdAt: string;
+  updatedAt?: string;
   redeemedAt?: string;
   recipeStandard?: 'Standard Chef Recipe' | 'Customized Ala Carte';
   autoReplySent?: boolean;

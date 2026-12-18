@@ -2392,22 +2392,31 @@ export default function App() {
   const handleUpdateRedemptionOrder = (updatedOrder: MealRedemption) => {
     const stampedOrder: MealRedemption = {
       ...updatedOrder,
-      ...({ updatedAt: new Date().toISOString() } as any),
+      updatedAt: new Date().toISOString(),
     };
-    const next = redemptions.map((r) => {
-      if (
-        r.id === stampedOrder.id ||
-        (stampedOrder.orderNumber && r.orderNumber === stampedOrder.orderNumber)
-      ) {
-        return stampedOrder;
-      }
-      return r;
+    setRedemptions((prev) => {
+      let matched = false;
+      const mapped = prev.map((r) => {
+        if (
+          r.id === stampedOrder.id ||
+          (stampedOrder.orderNumber && r.orderNumber === stampedOrder.orderNumber)
+        ) {
+          matched = true;
+          return stampedOrder;
+        }
+        return r;
+      });
+      const next = matched ? mapped : [stampedOrder, ...mapped];
+      try {
+        localStorage.setItem('chillhealthy_redemptions', JSON.stringify(next));
+      } catch {}
+      void pushSyncStore({
+        upsertRedemption: stampedOrder,
+        redemptions: next,
+        forceBroadcast: true,
+      });
+      return next;
     });
-    setRedemptions(next);
-    try {
-      localStorage.setItem('chillhealthy_redemptions', JSON.stringify(next));
-    } catch {}
-    void pushSyncStore({ upsertRedemption: stampedOrder, redemptions: next });
   };
 
   const handleUpdateMemberCredits = (memberId: string, deltaMeals: number) => {

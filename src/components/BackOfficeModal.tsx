@@ -89,7 +89,7 @@ import {
   MalaysiaBankHoliday,
 } from '../utils/malaysiaHolidays';
 import { ChillLogo } from './ChillLogo';
-import { MEAL_ITEMS } from '../data/menuData';
+import { MEAL_ITEMS, DELIVERY_AREAS } from '../data/menuData';
 import {
   RedemptionCalendarPicker,
   formatLocalYMD,
@@ -245,6 +245,21 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
   const [previewAutoReplyOrder, setPreviewAutoReplyOrder] = useState<MealRedemption | null>(null);
   const [copiedReplyText, setCopiedReplyText] = useState<boolean>(false);
   const [editingOrder, setEditingOrder] = useState<MealRedemption | null>(null);
+  const [editOrderSaveAddrToProfile, setEditOrderSaveAddrToProfile] = useState<'none' | 'addr1' | 'addr2'>('none');
+
+  const findMemberForRedemption = (red: Pick<MealRedemption, 'memberId' | 'memberPhone'>): MemberAccount | undefined => {
+    const normalizedPhone = normalizeMalaysianPhone(red.memberPhone || '');
+    return members.find(
+      (m) =>
+        (red.memberId && m.id === red.memberId) ||
+        (normalizedPhone && normalizeMalaysianPhone(m.phone || '') === normalizedPhone)
+    );
+  };
+
+  const openEditOrderModal = (order: MealRedemption) => {
+    setEditingOrder({ ...order });
+    setEditOrderSaveAddrToProfile('none');
+  };
   const [customTurnOffDate, setCustomTurnOffDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
 
   // Thermal Sticker Print Modal State (A6 / 6-inch sticker PDF sorted by customer name)
@@ -4401,10 +4416,68 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                   e.preventDefault();
                   if (!editingOrder) return;
 
+                  const cleanedOrder: MealRedemption = {
+                    ...editingOrder,
+                    deliveryAddress: (editingOrder.deliveryAddress || '').trim(),
+                    area: (editingOrder.area || '').trim(),
+                    postalCode: (editingOrder.postalCode || '').trim(),
+                    updatedAt: new Date().toISOString(),
+                  };
+
                   if (onUpdateRedemptionOrder) {
-                    onUpdateRedemptionOrder(editingOrder);
+                    onUpdateRedemptionOrder(cleanedOrder);
                   }
-                  triggerToast(`✓ Order for ${editingOrder.memberName} updated successfully!`);
+
+                  // Optionally persist the edited delivery address back onto the customer's profile
+                  if (editOrderSaveAddrToProfile !== 'none' && onUpdateMemberAccount && cleanedOrder.deliveryAddress) {
+                    const matchedMember = findMemberForRedemption(cleanedOrder);
+                    if (matchedMember) {
+                      const updatedMember: MemberAccount =
+                        editOrderSaveAddrToProfile === 'addr1'
+                          ? {
+                              ...matchedMember,
+                              address: cleanedOrder.deliveryAddress,
+                              area: cleanedOrder.area || matchedMember.area,
+                              postalCode: cleanedOrder.postalCode || matchedMember.postalCode,
+                              updatedAt: new Date().toISOString(),
+                            }
+                          : {
+                              ...matchedMember,
+                              address2: cleanedOrder.deliveryAddress,
+                              area2: cleanedOrder.area || matchedMember.area2 || matchedMember.area,
+                              postalCode2: cleanedOrder.postalCode || matchedMember.postalCode2 || '',
+                              updatedAt: new Date().toISOString(),
+                            };
+                      onUpdateMemberAccount(updatedMember);
+                    }
+                  }
+
+                  // Keep recent Back Office booking banner in sync if editing that order
+                  if (
+                    adminMealLastBooked &&
+                    (adminMealLastBooked.orderNo === cleanedOrder.orderNumber ||
+                      adminMealLastBooked.orderNo === cleanedOrder.id)
+                  ) {
+                    setAdminMealLastBooked((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            deliveryDate: cleanedOrder.deliveryDate,
+                            slot: cleanedOrder.deliverySlot,
+                            mealName: cleanedOrder.mealName,
+                            mealNameZh: cleanedOrder.mealNameZh,
+                            address: `${cleanedOrder.deliveryAddress}, ${cleanedOrder.area}${cleanedOrder.postalCode ? ` (${cleanedOrder.postalCode})` : ''}`,
+                          }
+                        : prev
+                    );
+                  }
+
+                  triggerToast(
+                    language === 'en'
+                      ? `✓ Order & delivery address for ${cleanedOrder.memberName} updated & synced!`
+                      : `✓ 已更新并实时同步 ${cleanedOrder.memberName} 的订单与配送地址！`
+                  );
+                  setEditOrderSaveAddrToProfile('none');
                   setEditingOrder(null);
                 };
 
@@ -4783,22 +4856,53 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                             <strong>{adminMealLastBooked.deliveryDate}</strong> ({adminMealLastBooked.slot}). Remaining balance:{' '}
                                             <strong>{adminMealLastBooked.remainingAfter} meals</strong>.
                                           </p>
-                                          <a
-                                            href={buildWhatsAppUrl(
-                                              adminMealLastBooked.memberPhone,
-                                              `Hi ${adminMealLastBooked.memberName}, our Back Office has placed your meal order for ${adminMealLastBooked.deliveryDate}!\n\nOrder No: #${adminMealLastBooked.orderNo}\nMeal: ${adminMealLastBooked.qty}x ${adminMealLastBooked.mealName} (${adminMealLastBooked.mealNameZh})\nDelivery Slot: ${adminMealLastBooked.slot}\nAddress: ${adminMealLastBooked.address}\nRemaining Balance: ${adminMealLastBooked.remainingAfter} meals\n\nYour delivery log has been updated in real time!`
-                                            )}
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            className="inline-flex items-center justify-center gap-1.5 w-full py-2 px-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-stone-950 font-black text-xs transition-all cursor-pointer"
-                                          >
-                                            <MessageCircle className="w-3.5 h-3.5" />
-                                            <span>
-                                              {language === 'en'
-                                                ? 'Send WhatsApp Confirmation to Customer'
-                                                : '一键发送 WhatsApp 订餐确认给客户'}
-                                            </span>
-                                          </a>
+                                          <p className="text-[11px] text-emerald-200 flex items-center gap-1.5">
+                                            <MapPin className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                                            <span className="truncate">{adminMealLastBooked.address}</span>
+                                          </p>
+                                          <div className="flex flex-col sm:flex-row gap-2">
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                const placedOrder = effectiveRedemptions.find(
+                                                  (r) =>
+                                                    r.orderNumber === adminMealLastBooked.orderNo ||
+                                                    r.id === adminMealLastBooked.orderNo
+                                                );
+                                                if (placedOrder) {
+                                                  openEditOrderModal(placedOrder);
+                                                } else {
+                                                  triggerToast(
+                                                    language === 'en'
+                                                      ? 'Scroll down to Kitchen Orders list to edit this order.'
+                                                      : '请在下方厨房订单列表中修改此订单地址。'
+                                                  );
+                                                }
+                                              }}
+                                              className="inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-white/15 hover:bg-white/25 text-white border border-emerald-500/40 font-bold text-xs transition-all cursor-pointer shrink-0"
+                                            >
+                                              <MapPin className="w-3.5 h-3.5 text-emerald-300" />
+                                              <span>
+                                                {language === 'en' ? 'Change Delivery Address' : '修改送餐地址'}
+                                              </span>
+                                            </button>
+                                            <a
+                                              href={buildWhatsAppUrl(
+                                                adminMealLastBooked.memberPhone,
+                                                `Hi ${adminMealLastBooked.memberName}, our Back Office has placed your meal order for ${adminMealLastBooked.deliveryDate}!\n\nOrder No: #${adminMealLastBooked.orderNo}\nMeal: ${adminMealLastBooked.qty}x ${adminMealLastBooked.mealName} (${adminMealLastBooked.mealNameZh})\nDelivery Slot: ${adminMealLastBooked.slot}\nAddress: ${adminMealLastBooked.address}\nRemaining Balance: ${adminMealLastBooked.remainingAfter} meals\n\nYour delivery log has been updated in real time!`
+                                              )}
+                                              target="_blank"
+                                              rel="noopener noreferrer"
+                                              className="inline-flex items-center justify-center gap-1.5 flex-1 py-2 px-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-stone-950 font-black text-xs transition-all cursor-pointer"
+                                            >
+                                              <MessageCircle className="w-3.5 h-3.5" />
+                                              <span>
+                                                {language === 'en'
+                                                  ? 'Send WhatsApp Confirmation to Customer'
+                                                  : '一键发送 WhatsApp 订餐确认给客户'}
+                                              </span>
+                                            </a>
+                                          </div>
                                         </div>
                                       )}
                                     </div>
@@ -5632,12 +5736,107 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                     </a>
                                   </p>
 
-                                  <p className="text-xs text-stone-600 flex items-center gap-1 mt-0.5">
-                                    <MapPin className="w-3.5 h-3.5 text-stone-400 shrink-0" />
-                                    <span>
-                                      {red.deliveryAddress}, {red.area} ({red.postalCode})
-                                    </span>
-                                  </p>
+                                  {(() => {
+                                    const cardMember = findMemberForRedemption(red);
+                                    const currentAddrNorm = (red.deliveryAddress || '').trim().toLowerCase();
+                                    const addr1Norm = (cardMember?.address || '').trim().toLowerCase();
+                                    const addr2Norm = (cardMember?.address2 || '').trim().toLowerCase();
+                                    const isAddr1 = Boolean(addr1Norm && currentAddrNorm === addr1Norm);
+                                    const isAddr2 = Boolean(addr2Norm && currentAddrNorm === addr2Norm);
+
+                                    const handleQuickSwitchAddress = (slot: 1 | 2) => {
+                                      if (!cardMember || !onUpdateRedemptionOrder) return;
+                                      const nextAddr = slot === 2 && cardMember.address2 ? cardMember.address2 : cardMember.address;
+                                      const nextArea = slot === 2 && cardMember.address2 ? (cardMember.area2 || cardMember.area) : cardMember.area;
+                                      const nextPostal = slot === 2 && cardMember.address2 ? (cardMember.postalCode2 || cardMember.postalCode || '') : (cardMember.postalCode || '');
+                                      if (!nextAddr) return;
+                                      onUpdateRedemptionOrder({
+                                        ...red,
+                                        deliveryAddress: nextAddr,
+                                        area: nextArea,
+                                        postalCode: nextPostal,
+                                        updatedAt: new Date().toISOString(),
+                                      });
+                                      triggerToast(
+                                        language === 'en'
+                                          ? `✓ Switched #${orderNo} delivery address to Address ${slot}: ${nextAddr}`
+                                          : `✓ 已将 #${orderNo} 送餐地址切换为地址 ${slot}：${nextAddr}`
+                                      );
+                                    };
+
+                                    return (
+                                      <div className="mt-1 space-y-1">
+                                        <p className="text-xs text-stone-700 flex items-start gap-1.5 leading-snug">
+                                          <MapPin className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                                          <span>
+                                            <span className="font-medium">
+                                              {red.deliveryAddress}
+                                              {red.area ? `, ${red.area}` : ''}
+                                              {red.postalCode ? ` (${red.postalCode})` : ''}
+                                            </span>
+                                            {isAddr1 && (
+                                              <span className="ml-1.5 inline-block text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                                {language === 'en' ? 'Addr 1' : '地址1'}
+                                              </span>
+                                            )}
+                                            {isAddr2 && (
+                                              <span className="ml-1.5 inline-block text-[10px] font-bold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                                {language === 'en' ? 'Addr 2' : '地址2'}
+                                              </span>
+                                            )}
+                                            {!isAddr1 && !isAddr2 && cardMember && (
+                                              <span className="ml-1.5 inline-block text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                                                {language === 'en' ? 'Custom Addr' : '自定义地址'}
+                                              </span>
+                                            )}
+                                          </span>
+                                        </p>
+
+                                        {/* Quick Delivery Address Switcher & Edit Shortcut */}
+                                        <div className="flex flex-wrap items-center gap-1.5 pl-5">
+                                          {cardMember?.address && (
+                                            <button
+                                              type="button"
+                                              onClick={() => handleQuickSwitchAddress(1)}
+                                              className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition-all cursor-pointer ${
+                                                isAddr1
+                                                  ? 'bg-emerald-700 text-white border-emerald-700'
+                                                  : 'bg-white text-stone-700 border-stone-200 hover:border-emerald-400 hover:bg-emerald-50'
+                                              }`}
+                                              title={`Switch to Address 1: ${cardMember.address}, ${cardMember.area}`}
+                                            >
+                                              {isAddr1 ? '✓ ' : ''}
+                                              {language === 'en' ? 'Use Addr 1' : '切至地址1'}
+                                            </button>
+                                          )}
+                                          {cardMember?.address2 && (
+                                            <button
+                                              type="button"
+                                              onClick={() => handleQuickSwitchAddress(2)}
+                                              className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition-all cursor-pointer ${
+                                                isAddr2
+                                                  ? 'bg-indigo-700 text-white border-indigo-700'
+                                                  : 'bg-white text-stone-700 border-stone-200 hover:border-indigo-400 hover:bg-indigo-50'
+                                              }`}
+                                              title={`Switch to Address 2: ${cardMember.address2}, ${cardMember.area2 || cardMember.area}`}
+                                            >
+                                              {isAddr2 ? '✓ ' : ''}
+                                              {language === 'en' ? 'Use Addr 2' : '切至地址2'}
+                                            </button>
+                                          )}
+                                          <button
+                                            type="button"
+                                            onClick={() => openEditOrderModal(red)}
+                                            className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 inline-flex items-center gap-1 transition-colors cursor-pointer"
+                                            title={language === 'en' ? 'Choose saved address or type a new delivery address' : '选择客户保存地址或输入新送餐地址'}
+                                          >
+                                            <Edit2 className="w-2.5 h-2.5" />
+                                            <span>{language === 'en' ? 'Change Address' : '更改地址'}</span>
+                                          </button>
+                                        </div>
+                                      </div>
+                                    );
+                                  })()}
 
                                   <div className="flex flex-wrap items-center gap-2 text-[11px] text-stone-500 mt-1.5">
                                     <span className="bg-emerald-50 text-emerald-800 font-bold px-2 py-0.5 rounded-md border border-emerald-200">
@@ -5700,7 +5899,7 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                 {/* Edit Order Button */}
                                 <button
                                   type="button"
-                                  onClick={() => setEditingOrder({ ...red })}
+                                  onClick={() => openEditOrderModal(red)}
                                   className="px-3 py-2 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-800 text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer border border-stone-200"
                                   title="Edit customer delivery location, date, or meal selection"
                                 >
@@ -5872,52 +6071,274 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                               </div>
                             </div>
 
-                            {/* Change Location: Delivery Address, Area, Postal Code */}
-                            <div>
-                              <label className="text-xs font-bold text-stone-700 block mb-1">
-                                {language === 'en' ? 'Delivery Address (Location)' : '配送详细地址'} *
-                              </label>
-                              <textarea
-                                rows={2}
-                                required
-                                value={editingOrder.deliveryAddress}
-                                onChange={(e) =>
-                                  setEditingOrder({ ...editingOrder, deliveryAddress: e.target.value })
-                                }
-                                className="w-full text-xs px-3 py-2 rounded-xl border border-stone-200 focus:ring-2 focus:ring-emerald-600 focus:outline-none"
-                              />
-                            </div>
+                            {/* Change Location: Choose Customer Saved Address or Edit Custom Delivery Address */}
+                            {(() => {
+                              const matchedEditMember = findMemberForRedemption(editingOrder);
+                              const currentEditAddrNorm = (editingOrder.deliveryAddress || '').trim().toLowerCase();
+                              const mAddr1Norm = (matchedEditMember?.address || '').trim().toLowerCase();
+                              const mAddr2Norm = (matchedEditMember?.address2 || '').trim().toLowerCase();
+                              const isUsingAddr1 = Boolean(mAddr1Norm && currentEditAddrNorm === mAddr1Norm);
+                              const isUsingAddr2 = Boolean(mAddr2Norm && currentEditAddrNorm === mAddr2Norm);
 
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                              <div>
-                                <label className="text-xs font-bold text-stone-700 block mb-1">
-                                  {language === 'en' ? 'Area / Region' : '区域'} *
-                                </label>
-                                <input
-                                  type="text"
-                                  required
-                                  value={editingOrder.area}
-                                  onChange={(e) =>
-                                    setEditingOrder({ ...editingOrder, area: e.target.value })
-                                  }
-                                  className="w-full text-xs px-3 py-2 rounded-xl border border-stone-200 focus:ring-2 focus:ring-emerald-600 focus:outline-none"
-                                />
-                              </div>
+                              // Collect up to 3 distinct past custom delivery addresses used by this customer
+                              const memberPhoneNorm = normalizeMalaysianPhone(editingOrder.memberPhone || '');
+                              const seenPast = new Set<string>([mAddr1Norm, mAddr2Norm].filter(Boolean));
+                              const pastAddresses: Array<{ address: string; area: string; postalCode: string }> = [];
+                              for (const pastOrder of effectiveRedemptions) {
+                                const sameCustomer =
+                                  (editingOrder.memberId && pastOrder.memberId === editingOrder.memberId) ||
+                                  (memberPhoneNorm && normalizeMalaysianPhone(pastOrder.memberPhone || '') === memberPhoneNorm);
+                                if (!sameCustomer) continue;
+                                const key = (pastOrder.deliveryAddress || '').trim().toLowerCase();
+                                if (!key || seenPast.has(key)) continue;
+                                seenPast.add(key);
+                                pastAddresses.push({
+                                  address: pastOrder.deliveryAddress.trim(),
+                                  area: (pastOrder.area || '').trim(),
+                                  postalCode: (pastOrder.postalCode || '').trim(),
+                                });
+                                if (pastAddresses.length >= 3) break;
+                              }
 
-                              <div>
-                                <label className="text-xs font-bold text-stone-700 block mb-1">
-                                  {language === 'en' ? 'Postal Code' : '邮编'}
-                                </label>
-                                <input
-                                  type="text"
-                                  value={editingOrder.postalCode}
-                                  onChange={(e) =>
-                                    setEditingOrder({ ...editingOrder, postalCode: e.target.value })
-                                  }
-                                  className="w-full text-xs px-3 py-2 rounded-xl border border-stone-200 focus:ring-2 focus:ring-emerald-600 focus:outline-none"
-                                />
-                              </div>
-                            </div>
+                              return (
+                                <div className="p-3.5 rounded-2xl bg-emerald-50/60 border border-emerald-200 space-y-3">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="flex items-center gap-1.5">
+                                      <MapPin className="w-4 h-4 text-emerald-700" />
+                                      <span className="text-xs font-extrabold text-emerald-950">
+                                        {language === 'en'
+                                          ? 'Delivery Address (Choose Saved or Edit Custom)'
+                                          : '配送地址（可选客户常用地址或自定义修改）'}
+                                      </span>
+                                    </div>
+                                    {matchedEditMember && (
+                                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white text-emerald-800 border border-emerald-200">
+                                        {matchedEditMember.name}
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  {/* Quick-Pick Saved Customer Addresses */}
+                                  {matchedEditMember && (matchedEditMember.address || matchedEditMember.address2) && (
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                      {matchedEditMember.address && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setEditingOrder({
+                                              ...editingOrder,
+                                              deliveryAddress: matchedEditMember.address,
+                                              area: matchedEditMember.area || editingOrder.area,
+                                              postalCode: matchedEditMember.postalCode || '',
+                                            });
+                                            setEditOrderSaveAddrToProfile('none');
+                                          }}
+                                          className={`p-2.5 rounded-xl border text-left text-[11px] transition-all cursor-pointer ${
+                                            isUsingAddr1
+                                              ? 'bg-emerald-700 text-white border-emerald-700 shadow-xs'
+                                              : 'bg-white text-stone-700 border-stone-200 hover:border-emerald-400 hover:bg-emerald-50/50'
+                                          }`}
+                                        >
+                                          <div className="flex items-center justify-between gap-1 mb-0.5">
+                                            <span className="font-extrabold">
+                                              {language === 'en' ? 'Address 1 (Primary)' : '地址 1（默认主地址）'}
+                                            </span>
+                                            {isUsingAddr1 && (
+                                              <span className="text-[10px] font-black bg-white/20 px-1.5 py-0.5 rounded">
+                                                ✓ {language === 'en' ? 'Selected' : '已选'}
+                                              </span>
+                                            )}
+                                          </div>
+                                          <p className={`text-[11px] line-clamp-2 ${isUsingAddr1 ? 'text-emerald-50' : 'text-stone-600'}`}>
+                                            {matchedEditMember.address}
+                                            {matchedEditMember.area ? `, ${matchedEditMember.area}` : ''}
+                                            {matchedEditMember.postalCode ? ` (${matchedEditMember.postalCode})` : ''}
+                                          </p>
+                                        </button>
+                                      )}
+
+                                      {matchedEditMember.address2 && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setEditingOrder({
+                                              ...editingOrder,
+                                              deliveryAddress: matchedEditMember.address2 || '',
+                                              area: matchedEditMember.area2 || matchedEditMember.area || editingOrder.area,
+                                              postalCode: matchedEditMember.postalCode2 || '',
+                                            });
+                                            setEditOrderSaveAddrToProfile('none');
+                                          }}
+                                          className={`p-2.5 rounded-xl border text-left text-[11px] transition-all cursor-pointer ${
+                                            isUsingAddr2
+                                              ? 'bg-indigo-700 text-white border-indigo-700 shadow-xs'
+                                              : 'bg-white text-stone-700 border-stone-200 hover:border-indigo-400 hover:bg-indigo-50/50'
+                                          }`}
+                                        >
+                                          <div className="flex items-center justify-between gap-1 mb-0.5">
+                                            <span className="font-extrabold">
+                                              {language === 'en' ? 'Address 2 (Secondary)' : '地址 2（备用地址）'}
+                                            </span>
+                                            {isUsingAddr2 && (
+                                              <span className="text-[10px] font-black bg-white/20 px-1.5 py-0.5 rounded">
+                                                ✓ {language === 'en' ? 'Selected' : '已选'}
+                                              </span>
+                                            )}
+                                          </div>
+                                          <p className={`text-[11px] line-clamp-2 ${isUsingAddr2 ? 'text-indigo-50' : 'text-stone-600'}`}>
+                                            {matchedEditMember.address2}
+                                            {matchedEditMember.area2 || matchedEditMember.area ? `, ${matchedEditMember.area2 || matchedEditMember.area}` : ''}
+                                            {matchedEditMember.postalCode2 ? ` (${matchedEditMember.postalCode2})` : ''}
+                                          </p>
+                                        </button>
+                                      )}
+                                    </div>
+                                  )}
+
+                                  {/* Past Custom Addresses used on earlier orders by this customer */}
+                                  {pastAddresses.length > 0 && (
+                                    <div className="space-y-1">
+                                      <span className="text-[10px] font-bold uppercase tracking-wider text-stone-500 block">
+                                        {language === 'en' ? 'Recent Other Addresses Used:' : '客户近期使用过的其他地址:'}
+                                      </span>
+                                      <div className="flex flex-wrap gap-1.5">
+                                        {pastAddresses.map((pa, idx) => {
+                                          const isSelectedPast = currentEditAddrNorm === pa.address.toLowerCase();
+                                          return (
+                                            <button
+                                              key={idx}
+                                              type="button"
+                                              onClick={() => {
+                                                setEditingOrder({
+                                                  ...editingOrder,
+                                                  deliveryAddress: pa.address,
+                                                  area: pa.area || editingOrder.area,
+                                                  postalCode: pa.postalCode || '',
+                                                });
+                                              }}
+                                              className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition-all cursor-pointer max-w-full truncate ${
+                                                isSelectedPast
+                                                  ? 'bg-amber-600 text-white border-amber-600'
+                                                  : 'bg-white text-stone-700 border-stone-200 hover:border-amber-400 hover:bg-amber-50'
+                                              }`}
+                                              title={`${pa.address}, ${pa.area} ${pa.postalCode}`}
+                                            >
+                                              📍 {pa.address}{pa.area ? ` · ${pa.area}` : ''}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  {/* Editable Custom Address Fields */}
+                                  <div>
+                                    <label className="text-xs font-bold text-stone-700 block mb-1">
+                                      {language === 'en' ? 'Delivery Address (Location)' : '配送详细地址'} *
+                                    </label>
+                                    <textarea
+                                      rows={2}
+                                      required
+                                      value={editingOrder.deliveryAddress}
+                                      onChange={(e) =>
+                                        setEditingOrder({ ...editingOrder, deliveryAddress: e.target.value })
+                                      }
+                                      placeholder={
+                                        language === 'en'
+                                          ? 'Type full street, unit/condo/office name...'
+                                          : '请输入完整门牌、公寓或办公楼地址...'
+                                      }
+                                      className="w-full text-xs px-3 py-2 rounded-xl border border-stone-200 bg-white focus:ring-2 focus:ring-emerald-600 focus:outline-none"
+                                    />
+                                  </div>
+
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                    <div>
+                                      <label className="text-xs font-bold text-stone-700 block mb-1">
+                                        {language === 'en' ? 'Area / Region' : '区域'} *
+                                      </label>
+                                      <input
+                                        type="text"
+                                        required
+                                        list="backoffice-edit-order-areas"
+                                        value={editingOrder.area}
+                                        onChange={(e) =>
+                                          setEditingOrder({ ...editingOrder, area: e.target.value })
+                                        }
+                                        placeholder="e.g. Klang, Subang Jaya, PJ, KL..."
+                                        className="w-full text-xs px-3 py-2 rounded-xl border border-stone-200 bg-white focus:ring-2 focus:ring-emerald-600 focus:outline-none"
+                                      />
+                                      <datalist id="backoffice-edit-order-areas">
+                                        {DELIVERY_AREAS.map((a) => (
+                                          <option key={a.name} value={a.name} />
+                                        ))}
+                                      </datalist>
+                                    </div>
+
+                                    <div>
+                                      <label className="text-xs font-bold text-stone-700 block mb-1">
+                                        {language === 'en' ? 'Postal Code' : '邮编'}
+                                      </label>
+                                      <input
+                                        type="text"
+                                        value={editingOrder.postalCode}
+                                        onChange={(e) =>
+                                          setEditingOrder({ ...editingOrder, postalCode: e.target.value })
+                                        }
+                                        placeholder="e.g. 41200"
+                                        className="w-full text-xs px-3 py-2 rounded-xl border border-stone-200 bg-white focus:ring-2 focus:ring-emerald-600 focus:outline-none"
+                                      />
+                                    </div>
+                                  </div>
+
+                                  {/* Optional: Save edited address back to Customer Profile */}
+                                  {matchedEditMember && onUpdateMemberAccount && !isUsingAddr1 && !isUsingAddr2 && editingOrder.deliveryAddress.trim().length > 0 && (
+                                    <div className="pt-1 border-t border-emerald-200/70">
+                                      <label className="text-[11px] font-bold text-stone-700 block mb-1.5">
+                                        {language === 'en'
+                                          ? 'Apply this new address to:'
+                                          : '此新地址应用范围：'}
+                                      </label>
+                                      <div className="flex flex-wrap gap-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => setEditOrderSaveAddrToProfile('none')}
+                                          className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition-all cursor-pointer ${
+                                            editOrderSaveAddrToProfile === 'none'
+                                              ? 'bg-stone-800 text-white border-stone-800'
+                                              : 'bg-white text-stone-600 border-stone-200 hover:border-stone-400'
+                                          }`}
+                                        >
+                                          {language === 'en' ? 'This order only' : '仅修改本次订单'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setEditOrderSaveAddrToProfile('addr2')}
+                                          className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition-all cursor-pointer ${
+                                            editOrderSaveAddrToProfile === 'addr2'
+                                              ? 'bg-indigo-700 text-white border-indigo-700'
+                                              : 'bg-white text-stone-600 border-stone-200 hover:border-indigo-400'
+                                          }`}
+                                        >
+                                          {language === 'en' ? '+ Also save as Address 2' : '+ 同时存为客户地址 2'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setEditOrderSaveAddrToProfile('addr1')}
+                                          className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition-all cursor-pointer ${
+                                            editOrderSaveAddrToProfile === 'addr1'
+                                              ? 'bg-emerald-700 text-white border-emerald-700'
+                                              : 'bg-white text-stone-600 border-stone-200 hover:border-emerald-400'
+                                          }`}
+                                        >
+                                          {language === 'en' ? '+ Also update Address 1' : '+ 同时更新客户地址 1'}
+                                        </button>
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })()}
 
                             {/* Dietary / Special Notes */}
                             <div>
