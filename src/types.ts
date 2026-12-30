@@ -211,7 +211,10 @@ export interface MemberPackageOrder {
   adminConfirmed: boolean; // Admin confirmation status for THIS specific plan order
   adminConfirmedAt?: string;
   deliverySlot?: string;
-  price?: number;
+  basePrice?: number; // Base plan price before portion upsize (e.g. 398)
+  isUpsized?: boolean; // Whether Portion Upsize (+extra protein & veggies) is active on this plan order
+  upsizePrice?: number; // Upsize add-on cost (e.g. 100 -> Total RM 498)
+  price?: number; // Final total price paid (basePrice + upsizePrice, e.g. 498)
   autoRevivedMeals?: number;
   isBurned?: boolean; // true if THIS specific plan order expired with unused meals
   specialCaseExtension?: boolean;
@@ -251,6 +254,9 @@ export interface MemberAccount {
     remainingMeals: number;
     purchasedDate: string;
     expiryDate: string; // The effective expiry date (calculated counting Mon-Fri weekdays & extended by suspended dates)
+    basePrice?: number;
+    isUpsized?: boolean;
+    upsizePrice?: number;
     price?: number;
     validityDays?: number; // Total weekdays validity (e.g. 14, 20, 30 Mon-Fri weekdays)
     firstRedeemedDate?: string; // The first date a meal was redeemed/ordered (activates the countdown clock)
@@ -356,6 +362,8 @@ export interface MealRedemption {
   adminConfirmedAt?: string;
   packageOrderId?: string; // Links meal redemption back to the specific MemberPackageOrder lot it consumed from
   packageOrderNumber?: string; // Human-readable plan order ref for Back Office traceability
+  isUpsized?: boolean; // Indicates upsized meal portion for Kitchen Prep, Thermal Stickers & Member Portal
+  upsizePrice?: number; // Portion upsize add-on cost on Package Subscription orders
 }
 
 export interface MealDeletionRefundRecord {

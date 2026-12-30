@@ -81,6 +81,9 @@ import {
   deriveActivePackageSummary,
   normalizePackageOrder,
   sortPackageOrdersFIFO,
+  resolvePackageOrderPricing,
+  applyUpsizeToPackageOrder,
+  formatPlanTitleWithUpsize,
 } from '../utils/packageOrders';
 import {
   getUpcomingMalaysiaBankHolidays,
@@ -273,6 +276,17 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
   const [deletionReasonInput, setDeletionReasonInput] = useState<string>('Kitchen maintenance / Customer requested schedule cancellation. Restored quota to package balance.');
   const [refundSearch, setRefundSearch] = useState<string>('');
   const [pendingPlanSelectionByPhone, setPendingPlanSelectionByPhone] = useState<Record<string, string>>({});
+  const [pendingUpsizeSelectionByPhone, setPendingUpsizeSelectionByPhone] = useState<
+    Record<string, { isUpsized: boolean; upsizePrice: number }>
+  >({});
+  const [upsizeModalTarget, setUpsizeModalTarget] = useState<{
+    member: MemberAccount;
+    order: MemberPackageOrder;
+    isUpsized: boolean;
+    basePrice: number;
+    upsizePrice: number;
+    note: string;
+  } | null>(null);
 
   // Local editable copy of Site Settings
   const [formSettings, setFormSettings] = useState<SiteSettings>({ ...siteSettings });
@@ -481,6 +495,8 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
   const [orderGenPlanNameZh, setOrderGenPlanNameZh] = useState<string>('');
   const [orderGenTotalMeals, setOrderGenTotalMeals] = useState<number>(20);
   const [orderGenPrice, setOrderGenPrice] = useState<number>(398);
+  const [orderGenIsUpsized, setOrderGenIsUpsized] = useState<boolean>(false);
+  const [orderGenUpsizePrice, setOrderGenUpsizePrice] = useState<number>(100);
   const [orderGenBonusMeals, setOrderGenBonusMeals] = useState<number>(0);
   const [orderGenPaymentMethod, setOrderGenPaymentMethod] = useState<string>('DuitNow QR');
   const [orderGenReferenceNo, setOrderGenReferenceNo] = useState<string>('');
@@ -776,12 +792,14 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
   const handleOpenOrderGenerator = (mem?: MemberAccount) => {
     const target = mem || members[0] || null;
     setOrderGenMember(target);
-    const defaultPlan = packages[0] || { id: 'p1', title: '20-Day Transformation Plan', titleZh: '20天健康塑形轻食配套', mealsTotal: 20, totalPrice: 398 };
+    const defaultPlan = packages[0] || { id: 'p1', title: '20-Day Transformation Plan', titleZh: '20天健康塑形轻食配套', mealsTotal: 20, totalPrice: 398, upsizePrice: 100 };
     setOrderGenPlanId(defaultPlan.id);
     setOrderGenPlanName(defaultPlan.title);
     setOrderGenPlanNameZh(defaultPlan.titleZh || defaultPlan.title);
     setOrderGenTotalMeals(defaultPlan.mealsTotal);
     setOrderGenPrice(defaultPlan.totalPrice);
+    setOrderGenIsUpsized(false);
+    setOrderGenUpsizePrice(Number(defaultPlan.upsizePrice || defaultPlan.mealsTotal * 5 || 100));
     setOrderGenBonusMeals(0);
     setOrderGenPaymentMethod('DuitNow QR');
     setOrderGenReferenceNo(`DN-${Date.now().toString().slice(-6)}`);
@@ -819,6 +837,12 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
       .reduce((sum, o) => sum + o.remainingMeals, 0);
     const newCombinedRemaining = currentRemaining + totalMealsToAdd;
 
+    const basePriceNum = Math.max(0, Number(orderGenPrice || 0));
+    const upsizeAmtNum = orderGenIsUpsized ? Math.max(0, Number(orderGenUpsizePrice || 0)) : 0;
+    const finalOrderTotal = Number((basePriceNum + upsizeAmtNum).toFixed(2));
+    const finalPlanNameEn = formatPlanTitleWithUpsize(orderGenPlanName, orderGenIsUpsized, 'en');
+    const finalPlanNameZh = formatPlanTitleWithUpsize(orderGenPlanNameZh || orderGenPlanName, orderGenIsUpsized, 'zh');
+
     // 1. Create Official Receipt
     let createdReceipt: OfficialReceipt | null = null;
     if (orderGenAutoIssueReceipt) {
@@ -826,10 +850,10 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
         orderGenMember,
         {
           id: orderGenPlanId || `custom-pkg-${Date.now()}`,
-          title: orderGenPlanName,
-          titleZh: orderGenPlanNameZh || orderGenPlanName,
+          title: finalPlanNameEn,
+          titleZh: finalPlanNameZh,
           mealsTotal: Number(orderGenTotalMeals),
-          totalPrice: Number(orderGenPrice),
+          totalPrice: finalOrderTotal,
         },
         siteSettings,
         orderGenPaymentMethod,
@@ -837,7 +861,10 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
       );
       createdReceipt.bonusMeals = Number(orderGenBonusMeals || 0);
       createdReceipt.paymentConfirmed = orderGenPaymentConfirmed;
-      createdReceipt.notes = orderGenNotes || createdReceipt.notes;
+      createdReceipt.notes =
+        (orderGenIsUpsized
+          ? `Portion Upsized (Base RM ${basePriceNum.toFixed(2)} + Upsize RM ${upsizeAmtNum.toFixed(2)} = Total RM ${finalOrderTotal.toFixed(2)}). `
+          : '') + (orderGenNotes || createdReceipt.notes || '');
       createdReceipt.confirmedBy = 'CHILL Back Office (Finance)';
 
       if (onSaveOfficialReceipt) {
@@ -851,13 +878,17 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
       generateUniqueOrderNumber('CH');
 
     // Credits history entries
+    const upsizeText = orderGenIsUpsized
+      ? ` · Portion Upsized (Base RM ${basePriceNum.toFixed(2)} + Upsize RM ${upsizeAmtNum.toFixed(2)} = Total RM ${finalOrderTotal.toFixed(2)})`
+      : ` · Paid RM ${finalOrderTotal.toFixed(2)}`;
     const newCreditEntries: MemberAccount['creditsHistory'] = [
       {
         id: `cr-pkg-${Date.now()}`,
         date: dateStr,
         type: 'purchase',
         amount: baseMealsToAdd,
-        note: `New Separate Plan Order #${generatedOrderNo}: ${orderGenPlanName} (${totalMealsToAdd}/${totalMealsToAdd} meals${orderGenBonusMeals > 0 ? ` incl. ${orderGenBonusMeals} bonus` : ''}${currentRemaining > 0 ? ` · Prior plan balance ${currentRemaining} kept separate · Combined available: ${newCombinedRemaining}` : ''}) · Paid RM ${Number(orderGenPrice).toFixed(2)} [Ref: ${orderGenReferenceNo || 'Verified'}]`,
+        paymentAmount: finalOrderTotal,
+        note: `New Separate Plan Order #${generatedOrderNo}: ${finalPlanNameEn} (${totalMealsToAdd}/${totalMealsToAdd} meals${orderGenBonusMeals > 0 ? ` incl. ${orderGenBonusMeals} bonus` : ''}${currentRemaining > 0 ? ` · Prior plan balance ${currentRemaining} kept separate · Combined available: ${newCombinedRemaining}` : ''})${upsizeText} [Ref: ${orderGenReferenceNo || 'Verified'}]`,
       },
     ];
 
@@ -867,7 +898,7 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
         date: dateStr,
         type: 'revive',
         amount: autoRevivedCount,
-        note: `🎉 Auto-revived ${autoRevivedCount} unredeemed meals from member's previous expired plan (${orderGenPlanName})!`,
+        note: `🎉 Auto-revived ${autoRevivedCount} unredeemed meals from member's previous expired plan (${finalPlanNameEn})!`,
       });
     }
 
@@ -898,8 +929,8 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
         id: `pkg-${generatedOrderNo.replace(/[^a-zA-Z0-9_-]/g, '')}-${Date.now().toString().slice(-4)}`,
         orderNumber: generatedOrderNo,
         planId: orderGenPlanId || 'custom-plan',
-        planName: orderGenPlanName,
-        planNameZh: orderGenPlanNameZh || orderGenPlanName,
+        planName: finalPlanNameEn,
+        planNameZh: finalPlanNameZh,
         totalMeals: totalMealsToAdd,
         remainingMeals: totalMealsToAdd,
         purchasedDate: dateStr,
@@ -912,7 +943,10 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
         adminConfirmedAt: orderGenPaymentConfirmed ? nowIso : undefined,
         autoRevivedMeals: autoRevivedCount > 0 ? autoRevivedCount : undefined,
         isBurned: false,
-        price: Number(orderGenPrice),
+        basePrice: basePriceNum,
+        isUpsized: orderGenIsUpsized,
+        upsizePrice: upsizeAmtNum,
+        price: finalOrderTotal,
         createdAt: nowIso,
       },
       suspendedDates
@@ -924,7 +958,7 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
 
     setIsGeneratingPackageOrder(false);
     triggerToast(
-      `✓ Created separate plan order #${generatedOrderNo} (${orderGenPlanName}: ${totalMealsToAdd}/${totalMealsToAdd} meals) for ${orderGenMember.name}!${
+      `✓ Created separate plan order #${generatedOrderNo} (${finalPlanNameEn} · RM ${finalOrderTotal.toFixed(2)}: ${totalMealsToAdd}/${totalMealsToAdd} meals) for ${orderGenMember.name}!${
         currentRemaining > 0 ? ` Prior plan balance (${currentRemaining} meals) kept separate.` : ''
       }`
     );
@@ -5709,6 +5743,27 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                       {red.orderType || 'Meal Plan Redemption'}
                                     </span>
 
+                                    {(() => {
+                                      const kitchenMember = findMemberForRedemption(red);
+                                      const linkedPkgOrd = kitchenMember
+                                        ? getMemberPackageOrders(kitchenMember).find(
+                                            (po) =>
+                                              (red.packageOrderId && po.id === red.packageOrderId) ||
+                                              (red.packageOrderNumber && po.orderNumber === red.packageOrderNumber)
+                                          ) || getMemberPackageOrders(kitchenMember)[0]
+                                        : undefined;
+                                      const isKitchenOrderUpsized = Boolean(
+                                        red.isUpsized ||
+                                          (linkedPkgOrd && resolvePackageOrderPricing(linkedPkgOrd, packages).isUpsized)
+                                      );
+                                      if (!isKitchenOrderUpsized) return null;
+                                      return (
+                                        <span className="text-[10px] font-black px-2 py-0.5 rounded-md bg-gradient-to-r from-amber-400 to-orange-400 text-stone-950 border border-amber-500 shadow-2xs">
+                                          🔥 {language === 'en' ? 'UPSIZED PORTION' : '加大分量'}
+                                        </span>
+                                      );
+                                    })()}
+
                                     {red.autoReplySent ? (
                                       <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 border border-sky-300 flex items-center gap-1">
                                         <CheckCircle className="w-3 h-3 text-sky-600" />
@@ -7394,7 +7449,7 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                           color: 'emerald',
                         };
 
-                      const combinedPending = [
+                      const combinedPending: MealRedemption[] = [
                         ...pendingPackageOrders,
                         ...unconfirmedMembersList
                           .filter((m) => {
@@ -7403,7 +7458,7 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                               (p) => cleanMPhone && (p.memberPhone || '').replace(/\D/g, '') === cleanMPhone
                             );
                           })
-                          .map((m) => {
+                          .map((m): MealRedemption => {
                             const cleanMPhone = (m.phone || '').replace(/\D/g, '');
                             const latestPendingLot = getPendingPackageOrders(m).slice(-1)[0];
                             const selectedPlanId =
@@ -7413,6 +7468,9 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                               defaultPlan.id;
                             const chosenPlan =
                               packages.find((p) => p.id === selectedPlanId) || defaultPlan;
+                            const lotPricing = latestPendingLot
+                              ? resolvePackageOrderPricing(latestPendingLot, packages)
+                              : null;
 
                             return {
                               id: `sub-${m.phone}`,
@@ -7431,6 +7489,9 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                               mealNameZh: latestPendingLot?.planNameZh || m.activePackage?.planNameZh || chosenPlan.titleZh,
                               mealImage: 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=800&q=80',
                               quantity: 1,
+                              totalAmount: lotPricing?.totalPrice ?? m.activePackage?.price ?? chosenPlan.totalPrice,
+                              isUpsized: Boolean(lotPricing?.isUpsized || m.activePackage?.isUpsized),
+                              upsizePrice: lotPricing?.upsizePrice ?? m.activePackage?.upsizePrice ?? 0,
                               status: 'Pending' as const,
                               createdAt: latestPendingLot?.createdAt || m.registeredAt || getTodayStr(),
                               autoReplySent: false,
@@ -7513,13 +7574,61 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                               const chosenPlan =
                                 packages.find((p) => p.id === selectedPlanId) || defaultPlan;
 
+                              // Detect whether this pending subscription already includes Portion Upsize
+                              const matchedPendingLot = matchedMember
+                                ? getPendingPackageOrders(matchedMember).find(
+                                    (po) => po.orderNumber === orderNo
+                                  ) || getPendingPackageOrders(matchedMember).slice(-1)[0]
+                                : undefined;
+                              const detectedLotPricing = matchedPendingLot
+                                ? resolvePackageOrderPricing(matchedPendingLot, packages)
+                                : null;
+                              const pkgOrderTotalNum = Number(pkgOrder.totalAmount || 0);
+                              const defaultUpsizeAmt = Number(
+                                chosenPlan.upsizePrice || (chosenPlan.mealsTotal || 20) * 5 || 100
+                              );
+                              const inferredUpsized = Boolean(
+                                pkgOrder.isUpsized ||
+                                  Number(pkgOrder.upsizePrice || 0) > 0 ||
+                                  /upsize|加大分量/i.test(pkgOrder.mealName || '') ||
+                                  /upsize|加大分量/i.test(pkgOrder.itemsSummary || '') ||
+                                  (pkgOrderTotalNum > Number(chosenPlan.totalPrice || 0) + 0.01) ||
+                                  detectedLotPricing?.isUpsized
+                              );
+                              const inferredUpsizeAmt =
+                                Number(pkgOrder.upsizePrice || 0) > 0
+                                  ? Number(pkgOrder.upsizePrice)
+                                  : pkgOrderTotalNum > Number(chosenPlan.totalPrice || 0) + 0.01
+                                  ? Number((pkgOrderTotalNum - Number(chosenPlan.totalPrice || 0)).toFixed(2))
+                                  : detectedLotPricing && detectedLotPricing.upsizePrice > 0
+                                  ? detectedLotPricing.upsizePrice
+                                  : defaultUpsizeAmt;
+                              const pendingUpsizeState = pendingUpsizeSelectionByPhone[cleanPkgPhone] || {
+                                isUpsized: inferredUpsized,
+                                upsizePrice: inferredUpsizeAmt,
+                              };
+                              const pendingBasePrice = Number(chosenPlan.totalPrice || 398);
+                              const pendingFinalTotal = Number(
+                                (
+                                  pendingBasePrice +
+                                  (pendingUpsizeState.isUpsized ? Math.max(0, pendingUpsizeState.upsizePrice) : 0)
+                                ).toFixed(2)
+                              );
+                              const pendingPlanTitleEn = formatPlanTitleWithUpsize(
+                                chosenPlan.title,
+                                pendingUpsizeState.isUpsized,
+                                'en'
+                              );
+                              const pendingPlanTitleZh = formatPlanTitleWithUpsize(
+                                chosenPlan.titleZh || chosenPlan.title,
+                                pendingUpsizeState.isUpsized,
+                                'zh'
+                              );
+
                               const handleConfirmPackage = () => {
                                 const memberToUpdate = matchedMember || members.find(
                                   (m) => (cleanPkgPhone && (m.phone || '').replace(/\D/g, '') === cleanPkgPhone) || m.id === pkgOrder.memberId
                                 );
-
-                                const planTotalMeals = Number(chosenPlan.mealsTotal || 20);
-                                const planValidityDays = Number(chosenPlan.validityDays || 30);
 
                                 if (memberToUpdate && onUpdateMemberAccount) {
                                   const hasCustomPlanChoice = Boolean(pendingPlanSelectionByPhone[cleanPkgPhone]);
@@ -7527,7 +7636,13 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                     memberToUpdate,
                                     orderNo,
                                     hasCustomPlanChoice || !memberToUpdate.activePackage ? chosenPlan : undefined,
-                                    siteSettings.disabledDeliveryDates || []
+                                    siteSettings.disabledDeliveryDates || [],
+                                    {
+                                      isUpsized: pendingUpsizeState.isUpsized,
+                                      upsizePrice: pendingUpsizeState.isUpsized
+                                        ? Math.max(0, pendingUpsizeState.upsizePrice)
+                                        : 0,
+                                    }
                                   );
                                   onUpdateMemberAccount(updated);
                                 }
@@ -7535,23 +7650,31 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                   onUpdateRedemptionOrder({
                                     ...pkgOrder,
                                     mealId: chosenPlan.id,
-                                    mealName: chosenPlan.title,
-                                    mealNameZh: chosenPlan.titleZh,
+                                    mealName: pendingPlanTitleEn,
+                                    mealNameZh: pendingPlanTitleZh,
+                                    totalAmount: pendingFinalTotal,
+                                    isUpsized: pendingUpsizeState.isUpsized,
+                                    upsizePrice: pendingUpsizeState.isUpsized
+                                      ? Math.max(0, pendingUpsizeState.upsizePrice)
+                                      : 0,
                                     adminConfirmed: true,
                                     status: 'Delivered',
                                   });
                                 }
                                 triggerToast(
                                   language === 'en'
-                                    ? `✓ Confirmed #${orderNo} (${chosenPlan.title})! ${pkgOrder.memberName} can now redeem meals.`
-                                    : `✓ 已确认开通 #${orderNo} (${chosenPlan.titleZh || chosenPlan.title})！客户 ${pkgOrder.memberName} 现已可在前台选餐。`
+                                    ? `✓ Confirmed #${orderNo} (${pendingPlanTitleEn} · RM ${pendingFinalTotal.toFixed(0)})! ${pkgOrder.memberName} can now redeem meals.`
+                                    : `✓ 已确认开通 #${orderNo} (${pendingPlanTitleZh} · RM ${pendingFinalTotal.toFixed(0)})！客户 ${pkgOrder.memberName} 现已可在前台选餐。`
                                 );
                               };
 
                               const customerWaText = encodeURIComponent(
                                 `Hi ${pkgOrder.memberName}! 👋\n\n` +
                                 `Great news from *CHILL Healthy 潮轻食*! 🍱\n` +
-                                `Your package subscription order *#${orderNo}* (${chosenPlan.titleZh || chosenPlan.title}) has been officially *CONFIRMED & ACTIVATED* by admin! 🎉\n\n` +
+                                `Your package subscription order *#${orderNo}* (${pendingPlanTitleZh || pendingPlanTitleEn}) has been officially *CONFIRMED & ACTIVATED* by admin! 🎉\n` +
+                                (pendingUpsizeState.isUpsized
+                                  ? `🔥 *Portion Upsized:* Base RM ${pendingBasePrice.toFixed(0)} + Upsize RM ${pendingUpsizeState.upsizePrice.toFixed(0)} = *Total RM ${pendingFinalTotal.toFixed(0)}*\n\n`
+                                  : `💰 *Total Paid:* RM ${pendingFinalTotal.toFixed(0)}\n\n`) +
                                 `You can now log into your Member Portal at *chill-healthy.com* (Login ID: ${pkgOrder.memberPhone}) to redeem your daily meals and select delivery dates.\n\n` +
                                 `Delivery Slot: ${pkgOrder.deliverySlot}\n` +
                                 `Address: ${pkgOrder.deliveryAddress}, ${pkgOrder.area} (${pkgOrder.postalCode})\n\n` +
@@ -7568,11 +7691,11 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                     <div className="flex items-start justify-between gap-2 border-b border-stone-100 pb-2.5">
                                       <div>
                                         <h5 className="font-heading font-black text-sm sm:text-base text-stone-900 leading-tight">
-                                          {chosenPlan.title || pkgOrder.mealName || '2-Person Duo Meal Plan'}
+                                          {pendingPlanTitleEn || pkgOrder.mealName || '2-Person Duo Meal Plan'}
                                         </h5>
-                                        {(chosenPlan.titleZh || pkgOrder.mealNameZh) && (
+                                        {(pendingPlanTitleZh || pkgOrder.mealNameZh) && (
                                           <p className="text-xs font-bold text-emerald-800">
-                                            ({chosenPlan.titleZh || pkgOrder.mealNameZh})
+                                            ({pendingPlanTitleZh || pkgOrder.mealNameZh})
                                           </p>
                                         )}
                                         <div className="flex items-center gap-1.5 mt-1">
@@ -7645,10 +7768,20 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                           value={selectedPlanId}
                                           onChange={(e) => {
                                             const val = e.target.value;
+                                            const nextPkg = packages.find((p) => p.id === val);
                                             setPendingPlanSelectionByPhone((prev) => ({
                                               ...prev,
                                               [cleanPkgPhone]: val,
                                             }));
+                                            if (nextPkg) {
+                                              setPendingUpsizeSelectionByPhone((prev) => ({
+                                                ...prev,
+                                                [cleanPkgPhone]: {
+                                                  isUpsized: pendingUpsizeState.isUpsized,
+                                                  upsizePrice: Number(nextPkg.upsizePrice || nextPkg.mealsTotal * 5 || 100),
+                                                },
+                                              }));
+                                            }
                                           }}
                                           className="w-full px-2.5 py-1.5 rounded-xl bg-white border border-amber-300 text-xs font-bold text-stone-900 focus:outline-none focus:ring-2 focus:ring-emerald-600"
                                         >
@@ -7658,6 +7791,69 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                             </option>
                                           ))}
                                         </select>
+                                      </div>
+
+                                      {/* Portion Upsize Toggle & Price Breakdown inside Pending Confirmation */}
+                                      <div className={`p-2.5 rounded-xl border transition-all space-y-1.5 ${
+                                        pendingUpsizeState.isUpsized
+                                          ? 'bg-amber-50 border-amber-400'
+                                          : 'bg-white border-stone-200'
+                                      }`}>
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                          <label className="inline-flex items-center gap-1.5 cursor-pointer font-extrabold text-[11px] text-stone-900">
+                                            <input
+                                              type="checkbox"
+                                              checked={pendingUpsizeState.isUpsized}
+                                              onChange={(e) => {
+                                                setPendingUpsizeSelectionByPhone((prev) => ({
+                                                  ...prev,
+                                                  [cleanPkgPhone]: {
+                                                    isUpsized: e.target.checked,
+                                                    upsizePrice:
+                                                      pendingUpsizeState.upsizePrice > 0
+                                                        ? pendingUpsizeState.upsizePrice
+                                                        : defaultUpsizeAmt,
+                                                  },
+                                                }));
+                                              }}
+                                              className="w-3.5 h-3.5 rounded text-amber-600 accent-amber-600"
+                                            />
+                                            <span>
+                                              🔥 {language === 'en' ? 'Portion Upsize (+RM)' : '加大分量升级 (+RM)'}
+                                            </span>
+                                          </label>
+                                          {pendingUpsizeState.isUpsized && (
+                                            <div className="flex items-center gap-1">
+                                              <span className="text-[10px] font-bold text-amber-900">+RM</span>
+                                              <input
+                                                type="number"
+                                                min="0"
+                                                step="1"
+                                                value={pendingUpsizeState.upsizePrice}
+                                                onChange={(e) => {
+                                                  setPendingUpsizeSelectionByPhone((prev) => ({
+                                                    ...prev,
+                                                    [cleanPkgPhone]: {
+                                                      isUpsized: true,
+                                                      upsizePrice: Math.max(0, parseFloat(e.target.value) || 0),
+                                                    },
+                                                  }));
+                                                }}
+                                                className="w-20 px-2 py-0.5 rounded-lg border border-amber-400 bg-white text-xs font-black text-amber-950 font-mono"
+                                              />
+                                            </div>
+                                          )}
+                                        </div>
+                                        <div className="text-[11px] font-mono font-extrabold text-stone-800 flex items-center justify-between">
+                                          <span>
+                                            {pendingUpsizeState.isUpsized
+                                              ? `RM ${pendingBasePrice.toFixed(0)} + RM ${pendingUpsizeState.upsizePrice.toFixed(0)} Upsize`
+                                              : `Base Plan RM ${pendingBasePrice.toFixed(0)}`}
+                                          </span>
+                                          <span className={pendingUpsizeState.isUpsized ? 'text-amber-900 bg-amber-200 px-2 py-0.5 rounded-md' : 'text-emerald-800'}>
+                                            Total: RM {pendingFinalTotal.toFixed(0)}
+                                          </span>
+                                        </div>
                                       </div>
 
                                       <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -7948,6 +8144,8 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                                   cls: 'bg-red-100 text-red-800 border-red-300',
                                                 };
 
+                                          const ordPricing = resolvePackageOrderPricing(order, packages);
+
                                           return (
                                             <div
                                               key={order.id}
@@ -7956,6 +8154,8 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                                   ? 'bg-amber-50/90 border-amber-300'
                                                   : status === 'completed' || status === 'expired'
                                                   ? 'bg-stone-50/80 border-stone-200 opacity-85'
+                                                  : ordPricing.isUpsized
+                                                  ? 'bg-amber-50/40 border-amber-300 shadow-2xs'
                                                   : 'bg-white border-emerald-200 shadow-2xs'
                                               }`}
                                             >
@@ -7974,11 +8174,18 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                                       </span>
                                                     )}
                                                   </div>
-                                                  <span
-                                                    className={`inline-block mt-1 text-[9px] font-extrabold px-1.5 py-0.5 rounded-md border ${statusBadge.cls}`}
-                                                  >
-                                                    {statusBadge.label}
-                                                  </span>
+                                                  <div className="flex flex-wrap items-center gap-1 mt-1">
+                                                    <span
+                                                      className={`inline-block text-[9px] font-extrabold px-1.5 py-0.5 rounded-md border ${statusBadge.cls}`}
+                                                    >
+                                                      {statusBadge.label}
+                                                    </span>
+                                                    {ordPricing.isUpsized && (
+                                                      <span className="inline-block text-[9px] font-black px-1.5 py-0.5 rounded-md bg-gradient-to-r from-amber-400 to-orange-400 text-stone-950 border border-amber-500">
+                                                        🔥 {language === 'en' ? 'UPSIZED' : '加大分量'}
+                                                      </span>
+                                                    )}
+                                                  </div>
                                                 </div>
                                                 <div className="text-right shrink-0">
                                                   <span className="text-[9px] text-stone-400 block leading-none">
@@ -7988,6 +8195,55 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                                     {order.remainingMeals} / {order.totalMeals}
                                                   </span>
                                                 </div>
+                                              </div>
+
+                                              {/* Plan Price & Upsize Breakdown Bar + Quick Upsize Action */}
+                                              <div className={`flex flex-wrap items-center justify-between gap-1.5 px-2 py-1.5 rounded-lg border text-[10px] ${
+                                                ordPricing.isUpsized
+                                                  ? 'bg-amber-100/80 border-amber-300 text-amber-950'
+                                                  : 'bg-stone-50 border-stone-200 text-stone-700'
+                                              }`}>
+                                                <span className="font-mono font-extrabold">
+                                                  {ordPricing.isUpsized
+                                                    ? `RM ${ordPricing.basePrice.toFixed(0)} + RM ${ordPricing.upsizePrice.toFixed(0)} Upsize = Total RM ${ordPricing.totalPrice.toFixed(0)}`
+                                                    : `Plan Total: RM ${ordPricing.totalPrice.toFixed(0)}`}
+                                                </span>
+                                                {onUpdateMemberAccount && (
+                                                  <button
+                                                    type="button"
+                                                    onClick={() =>
+                                                      setUpsizeModalTarget({
+                                                        member: mem,
+                                                        order,
+                                                        isUpsized: true,
+                                                        basePrice: ordPricing.basePrice,
+                                                        upsizePrice:
+                                                          ordPricing.upsizePrice > 0
+                                                            ? ordPricing.upsizePrice
+                                                            : ordPricing.defaultUpsizePrice,
+                                                        note: '',
+                                                      })
+                                                    }
+                                                    className={`px-2 py-0.5 rounded-md font-extrabold text-[10px] transition-all cursor-pointer border ${
+                                                      ordPricing.isUpsized
+                                                        ? 'bg-white hover:bg-amber-50 text-amber-900 border-amber-400'
+                                                        : 'bg-amber-500 hover:bg-amber-600 text-stone-950 border-amber-600 shadow-2xs'
+                                                    }`}
+                                                    title={
+                                                      language === 'en'
+                                                        ? 'Upsize this plan order (e.g. +RM100) and sync to Back Office & Customer Portal'
+                                                        : '为此订单升级加大分量（例如 +RM100）并同步至后台与客户门户'
+                                                    }
+                                                  >
+                                                    {ordPricing.isUpsized
+                                                      ? language === 'en'
+                                                        ? '✎ Edit Upsize'
+                                                        : '✎ 修改加大'
+                                                      : language === 'en'
+                                                      ? `⚡ Upsize (+RM${ordPricing.defaultUpsizePrice.toFixed(0)})`
+                                                      : `⚡ 加大升级 (+RM${ordPricing.defaultUpsizePrice.toFixed(0)})`}
+                                                  </button>
+                                                )}
                                               </div>
 
                                               <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 pt-1 border-t border-stone-100 text-[10px] text-stone-600">
@@ -8398,6 +8654,247 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                       })}
                     </div>
 
+                    {/* MODAL 0: UPSIZE PLAN ORDER (e.g. RM 398 + RM 100 Upsize = Total RM 498) */}
+                    {upsizeModalTarget && (() => {
+                      const liveBase = Math.max(0, Number(upsizeModalTarget.basePrice || 0));
+                      const liveUpsize = upsizeModalTarget.isUpsized
+                        ? Math.max(0, Number(upsizeModalTarget.upsizePrice || 0))
+                        : 0;
+                      const liveTotal = Number((liveBase + liveUpsize).toFixed(2));
+
+                      const handleSaveUpsize = (e: React.FormEvent) => {
+                        e.preventDefault();
+                        if (!onUpdateMemberAccount) return;
+                        const updatedMember = applyUpsizeToPackageOrder(
+                          upsizeModalTarget.member,
+                          upsizeModalTarget.order.id,
+                          {
+                            isUpsized: upsizeModalTarget.isUpsized,
+                            basePrice: liveBase,
+                            upsizePrice: liveUpsize,
+                            note: upsizeModalTarget.note.trim() || undefined,
+                          },
+                          siteSettings.disabledDeliveryDates || []
+                        );
+                        onUpdateMemberAccount(updatedMember);
+                        triggerToast(
+                          upsizeModalTarget.isUpsized
+                            ? language === 'en'
+                              ? `✓ Upsized ${upsizeModalTarget.member.name} (${upsizeModalTarget.member.phone}): RM ${liveBase.toFixed(0)} + RM ${liveUpsize.toFixed(0)} = Total RM ${liveTotal.toFixed(0)} (Synced to Customer Portal!)`
+                              : `✓ 已为 ${upsizeModalTarget.member.name} (${upsizeModalTarget.member.phone}) 升级加大分量：RM ${liveBase.toFixed(0)} + RM ${liveUpsize.toFixed(0)} = 总计 RM ${liveTotal.toFixed(0)}（已实时同步至前台！）`
+                            : language === 'en'
+                            ? `✓ Updated ${upsizeModalTarget.member.name} to standard plan RM ${liveBase.toFixed(0)} (Synced!)`
+                            : `✓ 已将 ${upsizeModalTarget.member.name} 更新为标准配套 RM ${liveBase.toFixed(0)}（已同步！）`
+                        );
+                        setUpsizeModalTarget(null);
+                      };
+
+                      return (
+                        <div className="fixed inset-0 z-60 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+                          <div className="bg-white w-full max-w-md rounded-3xl overflow-hidden shadow-2xl border border-amber-300 flex flex-col animate-in fade-in zoom-in-95">
+                            <div className="bg-stone-900 text-white px-5 py-4 flex items-center justify-between border-b border-stone-800">
+                              <div className="flex items-center gap-2">
+                                <span className="text-lg">🔥</span>
+                                <div>
+                                  <h4 className="font-heading font-black text-sm sm:text-base text-white">
+                                    {language === 'en' ? 'Upsize Customer Plan Order' : '升级顾客配套加大分量'}
+                                  </h4>
+                                  <p className="text-[11px] text-amber-300 font-mono">
+                                    {upsizeModalTarget.member.name} · {upsizeModalTarget.member.phone}
+                                  </p>
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setUpsizeModalTarget(null)}
+                                className="text-stone-400 hover:text-white cursor-pointer"
+                              >
+                                <X className="w-5 h-5" />
+                              </button>
+                            </div>
+
+                            <form onSubmit={handleSaveUpsize} className="p-5 space-y-4 text-xs">
+                              <div className="p-3 rounded-2xl bg-stone-50 border border-stone-200 space-y-1">
+                                <span className="text-[10px] font-bold uppercase text-stone-400 block">
+                                  {language === 'en' ? 'Target Plan Order' : '目标套餐订单'}
+                                </span>
+                                <p className="font-bold text-stone-900">
+                                  {upsizeModalTarget.order.planName}
+                                  {upsizeModalTarget.order.orderNumber ? ` (#${upsizeModalTarget.order.orderNumber})` : ''}
+                                </p>
+                                <p className="text-[11px] text-stone-500">
+                                  {upsizeModalTarget.order.remainingMeals} / {upsizeModalTarget.order.totalMeals} Meals Left · Purchased {upsizeModalTarget.order.purchasedDate}
+                                </p>
+                              </div>
+
+                              {/* Toggle Portion Upsize ON/OFF */}
+                              <label className={`flex items-center justify-between p-3 rounded-2xl border-2 cursor-pointer transition-all ${
+                                upsizeModalTarget.isUpsized
+                                  ? 'bg-amber-50 border-amber-400 text-amber-950'
+                                  : 'bg-stone-50 border-stone-200 text-stone-600'
+                              }`}>
+                                <div className="flex items-center gap-2.5">
+                                  <input
+                                    type="checkbox"
+                                    checked={upsizeModalTarget.isUpsized}
+                                    onChange={(e) =>
+                                      setUpsizeModalTarget({
+                                        ...upsizeModalTarget,
+                                        isUpsized: e.target.checked,
+                                      })
+                                    }
+                                    className="w-4 h-4 rounded accent-amber-600"
+                                  />
+                                  <div>
+                                    <span className="font-extrabold block text-xs">
+                                      {language === 'en' ? 'Portion Upsize Active (+Extra Protein & Veggies)' : '启用加大分量（额外加肉加菜）'}
+                                    </span>
+                                    <span className="text-[10px] opacity-80">
+                                      {language === 'en'
+                                        ? 'Shows in Back Office, Kitchen Prep, Receipts & Customer Portal'
+                                        : '同步显示于后台管理、厨房备餐、正式收据及客户门户'}
+                                    </span>
+                                  </div>
+                                </div>
+                                <span className={`px-2 py-0.5 rounded-md font-black text-[10px] ${
+                                  upsizeModalTarget.isUpsized ? 'bg-amber-500 text-stone-950' : 'bg-stone-200 text-stone-600'
+                                }`}>
+                                  {upsizeModalTarget.isUpsized ? 'ON' : 'OFF'}
+                                </span>
+                              </label>
+
+                              {/* Base Price + Upsize Add-On Inputs */}
+                              <div className="grid grid-cols-2 gap-3">
+                                <div>
+                                  <label className="font-bold text-stone-700 block mb-1">
+                                    {language === 'en' ? 'Base Plan Price (RM)' : '原配套价格 (RM)'}
+                                  </label>
+                                  <div className="relative">
+                                    <span className="absolute left-3 top-2 text-stone-400 font-bold">RM</span>
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      step="0.01"
+                                      value={upsizeModalTarget.basePrice}
+                                      onChange={(e) =>
+                                        setUpsizeModalTarget({
+                                          ...upsizeModalTarget,
+                                          basePrice: Math.max(0, parseFloat(e.target.value) || 0),
+                                        })
+                                      }
+                                      className="w-full pl-9 pr-3 py-2 rounded-xl border border-stone-200 bg-white font-mono font-bold text-stone-900"
+                                    />
+                                  </div>
+                                </div>
+
+                                <div>
+                                  <label className="font-bold text-amber-900 block mb-1">
+                                    {language === 'en' ? 'Upsize Add-On (+RM)' : '加大升级加价 (+RM)'}
+                                  </label>
+                                  <div className="relative">
+                                    <span className="absolute left-3 top-2 text-amber-600 font-bold">+RM</span>
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      step="0.01"
+                                      disabled={!upsizeModalTarget.isUpsized}
+                                      value={upsizeModalTarget.isUpsized ? upsizeModalTarget.upsizePrice : 0}
+                                      onChange={(e) =>
+                                        setUpsizeModalTarget({
+                                          ...upsizeModalTarget,
+                                          upsizePrice: Math.max(0, parseFloat(e.target.value) || 0),
+                                        })
+                                      }
+                                      className="w-full pl-11 pr-3 py-2 rounded-xl border border-amber-400 bg-amber-50/40 font-mono font-black text-amber-950 disabled:opacity-50"
+                                    />
+                                  </div>
+                                </div>
+                              </div>
+
+                              {/* Quick Upsize Preset Buttons */}
+                              {upsizeModalTarget.isUpsized && (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-[10px] font-bold text-stone-500">Quick add-on:</span>
+                                  {[25, 50, 100, 200, 300].map((amt) => (
+                                    <button
+                                      key={amt}
+                                      type="button"
+                                      onClick={() =>
+                                        setUpsizeModalTarget({
+                                          ...upsizeModalTarget,
+                                          upsizePrice: amt,
+                                        })
+                                      }
+                                      className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold border cursor-pointer transition-all ${
+                                        upsizeModalTarget.upsizePrice === amt
+                                          ? 'bg-amber-500 text-stone-950 border-amber-600'
+                                          : 'bg-white text-stone-700 border-stone-200 hover:border-amber-400'
+                                      }`}
+                                    >
+                                      +RM {amt}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+
+                              {/* Live Total Calculation Banner */}
+                              <div className="p-3.5 rounded-2xl bg-emerald-950 text-white flex items-center justify-between gap-2">
+                                <div>
+                                  <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-300 block">
+                                    {language === 'en' ? 'Updated Plan Total' : '更新后配套总额'}
+                                  </span>
+                                  <span className="text-xs font-mono text-amber-300 font-bold">
+                                    {upsizeModalTarget.isUpsized
+                                      ? `RM ${liveBase.toFixed(2)} + RM ${liveUpsize.toFixed(2)} Upsize`
+                                      : `Standard RM ${liveBase.toFixed(2)}`}
+                                  </span>
+                                </div>
+                                <span className="font-heading font-black text-xl text-amber-300 font-mono">
+                                  RM {liveTotal.toFixed(2)}
+                                </span>
+                              </div>
+
+                              {/* Optional Payment / Reference Note */}
+                              <div>
+                                <label className="font-bold text-stone-600 block mb-1">
+                                  {language === 'en' ? 'Payment / Upsize Note (Optional)' : '升级付款备注（选填）'}
+                                </label>
+                                <input
+                                  type="text"
+                                  value={upsizeModalTarget.note}
+                                  onChange={(e) =>
+                                    setUpsizeModalTarget({
+                                      ...upsizeModalTarget,
+                                      note: e.target.value,
+                                    })
+                                  }
+                                  placeholder="e.g. Paid RM100 upsize top-up via DuitNow"
+                                  className="w-full px-3 py-2 rounded-xl border border-stone-200 bg-white text-xs"
+                                />
+                              </div>
+
+                              <div className="flex items-center gap-2.5 pt-1">
+                                <button
+                                  type="button"
+                                  onClick={() => setUpsizeModalTarget(null)}
+                                  className="flex-1 py-2.5 rounded-xl border border-stone-200 text-stone-600 hover:bg-stone-100 font-bold cursor-pointer"
+                                >
+                                  {language === 'en' ? 'Cancel' : '取消'}
+                                </button>
+                                <button
+                                  type="submit"
+                                  className="flex-1 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-stone-950 font-black shadow-md flex items-center justify-center gap-1.5 cursor-pointer"
+                                >
+                                  <Save className="w-4 h-4" />
+                                  <span>{language === 'en' ? 'Save & Sync Upsize' : '保存并同步加大分量'}</span>
+                                </button>
+                              </div>
+                            </form>
+                          </div>
+                        </div>
+                      );
+                    })()}
+
                     {/* MODAL 1: EDIT CUSTOMER & PACKAGE INFO */}
                     {editingMember && (
                       <div className="fixed inset-0 z-60 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
@@ -8735,59 +9232,161 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                                             </div>
                                           </div>
 
-                                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[10px]">
-                                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                                              <input
-                                                type="checkbox"
-                                                checked={ord.adminConfirmed !== false}
-                                                onChange={(e) =>
-                                                  updateOrderAt(idx, {
-                                                    adminConfirmed: e.target.checked,
-                                                    adminConfirmedAt: e.target.checked
-                                                      ? ord.adminConfirmedAt || new Date().toISOString()
-                                                      : undefined,
-                                                  })
-                                                }
-                                                className="w-3.5 h-3.5 rounded text-emerald-600"
-                                              />
-                                              <span className="font-bold text-stone-700">
-                                                Admin Confirmed
-                                              </span>
-                                            </label>
+                                            {/* Inline Price & Portion Upsize Editor */}
+                                            {(() => {
+                                              const edPricing = resolvePackageOrderPricing(ord, packages);
+                                              return (
+                                                <div className={`p-2.5 rounded-xl border space-y-2 ${
+                                                  edPricing.isUpsized
+                                                    ? 'bg-amber-50/80 border-amber-300'
+                                                    : 'bg-stone-50/80 border-stone-200'
+                                                }`}>
+                                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                                                      <input
+                                                        type="checkbox"
+                                                        checked={edPricing.isUpsized}
+                                                        onChange={(e) => {
+                                                          const nextUp = e.target.checked;
+                                                          const nextUpAmt = nextUp
+                                                            ? edPricing.upsizePrice > 0
+                                                              ? edPricing.upsizePrice
+                                                              : edPricing.defaultUpsizePrice
+                                                            : 0;
+                                                          updateOrderAt(idx, {
+                                                            planName: formatPlanTitleWithUpsize(ord.planName, nextUp, 'en'),
+                                                            planNameZh: formatPlanTitleWithUpsize(ord.planNameZh || ord.planName, nextUp, 'zh'),
+                                                            basePrice: edPricing.basePrice,
+                                                            isUpsized: nextUp,
+                                                            upsizePrice: nextUpAmt,
+                                                            price: Number((edPricing.basePrice + nextUpAmt).toFixed(2)),
+                                                          });
+                                                        }}
+                                                        className="w-3.5 h-3.5 rounded accent-amber-600"
+                                                      />
+                                                      <span className="font-extrabold text-[11px] text-stone-900">
+                                                        🔥 Portion Upsize (+Extra Protein & Veggies)
+                                                      </span>
+                                                    </label>
+                                                    <span className="font-mono font-black text-[11px] text-emerald-900 bg-white px-2 py-0.5 rounded-md border border-stone-200">
+                                                      {edPricing.isUpsized
+                                                        ? `RM ${edPricing.basePrice.toFixed(0)} + RM ${edPricing.upsizePrice.toFixed(0)} = Total RM ${edPricing.totalPrice.toFixed(0)}`
+                                                        : `Total RM ${edPricing.totalPrice.toFixed(0)}`}
+                                                    </span>
+                                                  </div>
+                                                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                                                    <div>
+                                                      <label className="font-bold text-stone-600 block mb-0.5 text-[10px]">
+                                                        Base Price (RM)
+                                                      </label>
+                                                      <input
+                                                        type="number"
+                                                        min="0"
+                                                        step="0.01"
+                                                        value={edPricing.basePrice}
+                                                        onChange={(e) => {
+                                                          const b = Math.max(0, parseFloat(e.target.value) || 0);
+                                                          const u = edPricing.isUpsized ? edPricing.upsizePrice : 0;
+                                                          updateOrderAt(idx, {
+                                                            basePrice: b,
+                                                            upsizePrice: u,
+                                                            price: Number((b + u).toFixed(2)),
+                                                          });
+                                                        }}
+                                                        className="w-full px-2 py-1 rounded-lg border border-stone-200 bg-white text-xs font-mono font-bold"
+                                                      />
+                                                    </div>
+                                                    <div>
+                                                      <label className="font-bold text-amber-900 block mb-0.5 text-[10px]">
+                                                        Upsize Add-On (+RM)
+                                                      </label>
+                                                      <input
+                                                        type="number"
+                                                        min="0"
+                                                        step="0.01"
+                                                        disabled={!edPricing.isUpsized}
+                                                        value={edPricing.isUpsized ? edPricing.upsizePrice : 0}
+                                                        onChange={(e) => {
+                                                          const u = Math.max(0, parseFloat(e.target.value) || 0);
+                                                          updateOrderAt(idx, {
+                                                            basePrice: edPricing.basePrice,
+                                                            isUpsized: u > 0,
+                                                            upsizePrice: u,
+                                                            price: Number((edPricing.basePrice + u).toFixed(2)),
+                                                          });
+                                                        }}
+                                                        className="w-full px-2 py-1 rounded-lg border border-amber-300 bg-white text-xs font-mono font-black text-amber-950 disabled:opacity-50"
+                                                      />
+                                                    </div>
+                                                    <div className="col-span-2 sm:col-span-1">
+                                                      <label className="font-bold text-emerald-800 block mb-0.5 text-[10px]">
+                                                        Total Price (RM)
+                                                      </label>
+                                                      <input
+                                                        type="text"
+                                                        readOnly
+                                                        value={`RM ${edPricing.totalPrice.toFixed(2)}`}
+                                                        className="w-full px-2 py-1 rounded-lg border border-emerald-200 bg-emerald-50 text-xs font-mono font-black text-emerald-950"
+                                                      />
+                                                    </div>
+                                                  </div>
+                                                </div>
+                                              );
+                                            })()}
 
-                                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                                              <input
-                                                type="checkbox"
-                                                checked={Boolean(ord.isActivated)}
-                                                onChange={(e) => {
-                                                  const act = e.target.checked;
-                                                  const eff = act
-                                                    ? ord.effectiveDate || ord.firstRedeemedDate || getTodayStr()
-                                                    : undefined;
-                                                  const nextExp = act
-                                                    ? calculateMonFriExpiryDate(
-                                                        eff!,
-                                                        ord.validityDays || 30,
-                                                        siteSettings.disabledDeliveryDates || []
-                                                      )
-                                                    : ord.expiryDate;
-                                                  updateOrderAt(idx, {
-                                                    isActivated: act,
-                                                    effectiveDate: eff,
-                                                    firstRedeemedDate: eff,
-                                                    expiryDate: nextExp,
-                                                    isBurned: false,
-                                                  });
-                                                }}
-                                                className="w-3.5 h-3.5 rounded text-emerald-600"
-                                              />
-                                              <span className="font-bold text-stone-700">
-                                                Activated ({ord.effectiveDate || ord.firstRedeemedDate || 'Pending 1st meal'})
-                                              </span>
-                                            </label>
+                                            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[10px]">
+                                              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                                                <input
+                                                  type="checkbox"
+                                                  checked={ord.adminConfirmed !== false}
+                                                  onChange={(e) =>
+                                                    updateOrderAt(idx, {
+                                                      adminConfirmed: e.target.checked,
+                                                      adminConfirmedAt: e.target.checked
+                                                        ? ord.adminConfirmedAt || new Date().toISOString()
+                                                        : undefined,
+                                                    })
+                                                  }
+                                                  className="w-3.5 h-3.5 rounded text-emerald-600"
+                                                />
+                                                <span className="font-bold text-stone-700">
+                                                  Admin Confirmed
+                                                </span>
+                                              </label>
+
+                                              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                                                <input
+                                                  type="checkbox"
+                                                  checked={Boolean(ord.isActivated)}
+                                                  onChange={(e) => {
+                                                    const act = e.target.checked;
+                                                    const eff = act
+                                                      ? ord.effectiveDate || ord.firstRedeemedDate || getTodayStr()
+                                                      : undefined;
+                                                    const nextExp = act
+                                                      ? calculateMonFriExpiryDate(
+                                                          eff!,
+                                                          ord.validityDays || 30,
+                                                          siteSettings.disabledDeliveryDates || []
+                                                        )
+                                                      : ord.expiryDate;
+                                                    updateOrderAt(idx, {
+                                                      isActivated: act,
+                                                      effectiveDate: eff,
+                                                      firstRedeemedDate: eff,
+                                                      expiryDate: nextExp,
+                                                      isBurned: false,
+                                                    });
+                                                  }}
+                                                  className="w-3.5 h-3.5 rounded text-emerald-600"
+                                                />
+                                                <span className="font-bold text-stone-700">
+                                                  Activated ({ord.effectiveDate || ord.firstRedeemedDate || 'Pending 1st meal'})
+                                                </span>
+                                              </label>
+                                            </div>
                                           </div>
-                                        </div>
-                                      ))}
+                                        ))}
                                     </div>
                                   )}
                                 </div>
@@ -9508,6 +10107,7 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                             setOrderGenPlanNameZh(pkg.titleZh || pkg.title);
                             setOrderGenTotalMeals(pkg.mealsTotal);
                             setOrderGenPrice(pkg.totalPrice);
+                            setOrderGenUpsizePrice(Number(pkg.upsizePrice || pkg.mealsTotal * 5 || 100));
                           }}
                           className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
                             isSelected
@@ -9568,7 +10168,7 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                     </div>
 
                     <div>
-                      <label className="font-bold text-stone-600 block mb-1">Package Price (RM)</label>
+                      <label className="font-bold text-stone-600 block mb-1">Base Plan Price (RM)</label>
                       <div className="relative">
                         <span className="absolute left-3 top-2.5 text-xs text-stone-400 font-bold">RM</span>
                         <input
@@ -9596,6 +10196,50 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                         <span className="absolute right-3 top-2.5 text-[10px] text-emerald-700 font-bold">free</span>
                       </div>
                     </div>
+                  </div>
+
+                  {/* Portion Upsize Add-On Box */}
+                  <div className={`p-3 rounded-2xl border-2 transition-all space-y-2 ${
+                    orderGenIsUpsized
+                      ? 'bg-amber-50 border-amber-400'
+                      : 'bg-stone-50 border-stone-200'
+                  }`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="inline-flex items-center gap-2 cursor-pointer font-extrabold text-xs text-stone-900">
+                        <input
+                          type="checkbox"
+                          checked={orderGenIsUpsized}
+                          onChange={(e) => setOrderGenIsUpsized(e.target.checked)}
+                          className="w-4 h-4 rounded accent-amber-600"
+                        />
+                        <span>
+                          🔥 {language === 'en' ? 'Add Portion Upsize (+Extra Protein & Veggies)' : '添加加大分量升级（额外肉量蔬菜）'}
+                        </span>
+                      </label>
+                      {orderGenIsUpsized && (
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-bold text-amber-900">+RM</span>
+                          <input
+                            type="number"
+                            min="0"
+                            step="1"
+                            value={orderGenUpsizePrice}
+                            onChange={(e) => setOrderGenUpsizePrice(Math.max(0, parseFloat(e.target.value) || 0))}
+                            className="w-24 px-2.5 py-1 rounded-lg border border-amber-400 bg-white font-mono font-black text-amber-950 text-xs"
+                          />
+                        </div>
+                      )}
+                    </div>
+                    {orderGenIsUpsized && (
+                      <div className="text-[11px] font-mono font-extrabold text-amber-950 flex items-center justify-between pt-1 border-t border-amber-200">
+                        <span>
+                          Base RM {Number(orderGenPrice || 0).toFixed(2)} + Upsize RM {Number(orderGenUpsizePrice || 0).toFixed(2)}
+                        </span>
+                        <span className="bg-amber-400 text-stone-950 px-2 py-0.5 rounded-md font-black">
+                          Total RM {(Number(orderGenPrice || 0) + Number(orderGenUpsizePrice || 0)).toFixed(2)}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -9717,9 +10361,13 @@ export const BackOfficeModal: React.FC<BackOfficeModalProps> = ({
                           </span>
                         </div>
                         <div className="text-right">
-                          <span className="text-emerald-400 block text-[11px]">Total Paid Amount</span>
+                          <span className="text-emerald-400 block text-[11px]">
+                            {orderGenIsUpsized
+                              ? `RM ${Number(orderGenPrice || 0).toFixed(0)} + RM ${Number(orderGenUpsizePrice || 0).toFixed(0)} Upsize`
+                              : 'Total Paid Amount'}
+                          </span>
                           <span className="font-heading font-black text-xl text-emerald-300">
-                            RM {Number(orderGenPrice).toFixed(2)}
+                            RM {(Number(orderGenPrice || 0) + (orderGenIsUpsized ? Number(orderGenUpsizePrice || 0) : 0)).toFixed(2)}
                           </span>
                         </div>
                       </div>

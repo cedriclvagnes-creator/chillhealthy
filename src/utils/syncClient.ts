@@ -692,6 +692,10 @@ export function mergeSingleMember(existing: MemberAccount, incoming: MemberAccou
           isActivated: Boolean(p.isActivated || existingMatch.isActivated),
           firstRedeemedDate: p.firstRedeemedDate || existingMatch.firstRedeemedDate,
           effectiveDate: p.effectiveDate || p.firstRedeemedDate || existingMatch.effectiveDate || existingMatch.firstRedeemedDate,
+          basePrice: p.basePrice ?? existingMatch.basePrice,
+          isUpsized: p.isUpsized !== undefined ? p.isUpsized : existingMatch.isUpsized,
+          upsizePrice: p.upsizePrice !== undefined ? p.upsizePrice : existingMatch.upsizePrice,
+          price: p.price ?? existingMatch.price,
         });
         orderMap.set(key, mergedOrder);
       } else {

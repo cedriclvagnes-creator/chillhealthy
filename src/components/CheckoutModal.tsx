@@ -331,6 +331,15 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       recipeStandard: hasPlan ? 'Standard Chef Recipe' : 'Customized Ala Carte',
       autoReplySent: false,
       adminConfirmed: !hasPlan, // Meal redemptions/alacarte active; package subscriptions require backend admin confirmation
+      ...(hasPlan && planItem?.planDetails?.isUpsized
+        ? {
+            isUpsized: true,
+            upsizePrice:
+              (planItem.planDetails.upsizeCost ||
+                Math.max(0, (planItem.price || 0) - (planItem.planDetails.basePrice || 0))) *
+              Math.max(1, Number(planItem.quantity || 1)),
+          }
+        : {}),
     };
 
     if (onOrderPlaced) {
@@ -383,6 +392,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         `*Registered Name (注册姓名):* ${name}\n` +
         `*Phone (联系电话):* ${phone}\n` +
         `*Package (所选配套):* ${planItem.title}\n` +
+        (planItem.planDetails?.isUpsized
+          ? `*Portion Upsize (加大分量):* YES (+RM ${((planItem.planDetails.upsizeCost || 0) * Math.max(1, Number(planItem.quantity || 1))).toFixed(2)} · Base RM ${((planItem.planDetails.basePrice || 0) * Math.max(1, Number(planItem.quantity || 1))).toFixed(2)})\n`
+          : '') +
         `*Delivery Slot (送餐时段):* ${deliverySlot}\n` +
         `*Total Amount (总额):* RM ${grandTotal.toFixed(2)}\n` +
         `*Delivery Address 1 (地址一):* ${address}, ${area} ${postalCode}\n` +

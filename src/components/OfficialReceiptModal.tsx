@@ -21,6 +21,7 @@ import { MemberAccount, MealPlan, OfficialReceipt, SiteSettings, Language } from
 import { ChillLogo } from './ChillLogo';
 import { createDefaultOfficialReceipt, buildReceiptWhatsAppMessage, COMPANY_NAME, COMPANY_REG_NO } from '../utils/receipt';
 import { buildWhatsAppUrl } from '../utils/whatsapp';
+import { resolvePackageOrderPricing, formatPlanTitleWithUpsize } from '../utils/packageOrders';
 
 export interface OfficialReceiptModalProps {
   isOpen: boolean;
@@ -49,19 +50,37 @@ export const OfficialReceiptModal: React.FC<OfficialReceiptModalProps> = ({
 }) => {
   const targetReceipt = existingReceipt || receiptProp;
 
-  // Available packages for this customer
-  const defaultPlan = member
-    ? packages.find((p) => p.id === member.activePackage?.planId || member.activePackage?.planName.includes(p.title)) ||
-      (member.activePackage
-        ? {
-            id: member.activePackage.planId || 'custom-plan',
-            title: member.activePackage.planName,
-            titleZh: member.activePackage.planNameZh,
-            mealsTotal: member.activePackage.totalMeals || 20,
-            totalPrice: (member.activePackage as any).price || 398,
-          }
-        : packages[0] || { id: 'p1', title: '20-Day Healthy Meal Plan', mealsTotal: 20, totalPrice: 398 })
-    : null;
+  // Available packages for this customer (preserving any Portion Upsize pricing e.g. RM 398 + RM 100 = RM 498)
+  const defaultPlan = (() => {
+    if (!member) return null;
+    if (member.activePackage) {
+      const resolved = resolvePackageOrderPricing(
+        {
+          planId: member.activePackage.planId,
+          planName: member.activePackage.planName,
+          planNameZh: member.activePackage.planNameZh,
+          totalMeals: member.activePackage.totalMeals || 20,
+          basePrice: member.activePackage.basePrice,
+          isUpsized: member.activePackage.isUpsized,
+          upsizePrice: member.activePackage.upsizePrice,
+          price: member.activePackage.price,
+        },
+        packages
+      );
+      return {
+        id: member.activePackage.planId || 'custom-plan',
+        title: formatPlanTitleWithUpsize(member.activePackage.planName, resolved.isUpsized, 'en'),
+        titleZh: formatPlanTitleWithUpsize(
+          member.activePackage.planNameZh || member.activePackage.planName,
+          resolved.isUpsized,
+          'zh'
+        ),
+        mealsTotal: member.activePackage.totalMeals || 20,
+        totalPrice: resolved.totalPrice,
+      };
+    }
+    return packages[0] || { id: 'p1', title: '20-Day Healthy Meal Plan', mealsTotal: 20, totalPrice: 398 };
+  })();
 
   const sanitizeReceipt = (r: OfficialReceipt): OfficialReceipt => {
     if (!r) return r;

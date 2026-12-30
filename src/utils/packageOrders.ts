@@ -1,4 +1,4 @@
-import { MemberAccount, MemberPackageOrder, MealPlan } from '../types';
+import { MemberAccount, MemberPackageOrder, MealPlan, MealRedemption } from '../types';
 import {
   calculateMonFriExpiryDate,
   getEffectivePackageExpiry,
@@ -6,6 +6,7 @@ import {
   getPlanValidityDays,
   getTodayStr,
 } from './packageExpiry';
+import { normalizeMalaysianPhone } from './malaysiaPhone';
 
 export type PackageOrderStatus = 'active' | 'queued' | 'pending' | 'completed' | 'expired';
 
@@ -19,6 +20,109 @@ export interface PackageOrderAllocation {
   justActivated: boolean;
   effectiveDate?: string;
   expiryDate: string;
+  isUpsized?: boolean;
+  upsizePrice?: number;
+}
+
+export interface ResolvedPackageOrderPricing {
+  isUpsized: boolean;
+  basePrice: number;
+  upsizePrice: number;
+  totalPrice: number;
+  defaultUpsizePrice: number;
+}
+
+export function stripUpsizeLabelEn(title: string): string {
+  return (title || '').replace(/\s*\(Upsized Portion\)/gi, '').trim();
+}
+
+export function stripUpsizeLabelZh(title: string): string {
+  return (title || '').replace(/\s*（加大分量版）|\s*\(加大分量版\)/g, '').trim();
+}
+
+export function formatPlanTitleWithUpsize(title: string, isUpsized: boolean, lang: 'en' | 'zh' = 'en'): string {
+  if (lang === 'zh') {
+    const clean = stripUpsizeLabelZh(title);
+    return isUpsized ? `${clean}（加大分量版）` : clean;
+  }
+  const clean = stripUpsizeLabelEn(title);
+  return isUpsized ? `${clean} (Upsized Portion)` : clean;
+}
+
+/**
+ * Resolves exact base price, upsize add-on, and total price for any MemberPackageOrder
+ * or activePackage, including auto-detecting legacy upsized purchases (e.g. RM398 + RM100 = RM498).
+ */
+export function resolvePackageOrderPricing(
+  order: Pick<
+    MemberPackageOrder,
+    'planId' | 'planName' | 'planNameZh' | 'totalMeals' | 'basePrice' | 'isUpsized' | 'upsizePrice' | 'price'
+  >,
+  packages: MealPlan[] = []
+): ResolvedPackageOrderPricing {
+  const cleanEn = stripUpsizeLabelEn(order.planName || '').toLowerCase();
+  const matchedPlan =
+    packages.find((p) => p.id === order.planId) ||
+    packages.find((p) => cleanEn && p.title.toLowerCase().includes(cleanEn)) ||
+    packages.find((p) => cleanEn && cleanEn.includes(p.title.toLowerCase()));
+
+  const defaultUpsizePrice = Math.max(
+    0,
+    Number(matchedPlan?.upsizePrice || (order.totalMeals ? order.totalMeals * 5 : 100))
+  );
+  const catalogBasePrice = Number(matchedPlan?.totalPrice || 0);
+  const recordedPrice = Number(order.price || 0);
+  const explicitBase = Number(order.basePrice || 0);
+  const explicitUpsize = Number(order.upsizePrice || 0);
+
+  const nameIndicatesUpsize =
+    /upsize|加大分量/i.test(order.planName || '') || /upsize|加大分量/i.test(order.planNameZh || '');
+  const priceExceedsCatalog =
+    catalogBasePrice > 0 && recordedPrice > catalogBasePrice + 0.01;
+
+  // Respect explicit admin toggle off (`isUpsized === false`) unless upsizePrice > 0
+  const isUpsized =
+    order.isUpsized === false && explicitUpsize <= 0
+      ? false
+      : Boolean(order.isUpsized || explicitUpsize > 0 || nameIndicatesUpsize || priceExceedsCatalog);
+
+  let basePrice = explicitBase || catalogBasePrice || recordedPrice || 398;
+  let upsizePrice = 0;
+
+  if (isUpsized) {
+    if (explicitUpsize > 0) {
+      upsizePrice = explicitUpsize;
+      if (!explicitBase && recordedPrice > explicitUpsize) {
+        basePrice = recordedPrice - explicitUpsize;
+      }
+    } else if (priceExceedsCatalog) {
+      basePrice = explicitBase || catalogBasePrice;
+      upsizePrice = Number((recordedPrice - basePrice).toFixed(2));
+    } else if (explicitBase > 0 && recordedPrice > explicitBase) {
+      upsizePrice = Number((recordedPrice - explicitBase).toFixed(2));
+    } else {
+      upsizePrice = defaultUpsizePrice;
+    }
+  } else {
+    upsizePrice = 0;
+    if (explicitBase > 0) {
+      basePrice = explicitBase;
+    } else if (recordedPrice > 0) {
+      basePrice = recordedPrice;
+    } else if (catalogBasePrice > 0) {
+      basePrice = catalogBasePrice;
+    }
+  }
+
+  const totalPrice = Number((basePrice + (isUpsized ? upsizePrice : 0)).toFixed(2));
+
+  return {
+    isUpsized,
+    basePrice: Number(basePrice.toFixed(2)),
+    upsizePrice: Number(upsizePrice.toFixed(2)),
+    totalPrice,
+    defaultUpsizePrice,
+  };
 }
 
 /**
@@ -41,6 +145,32 @@ export function normalizePackageOrder(order: MemberPackageOrder): MemberPackageO
   const firstRedeemedDate = order.firstRedeemedDate || order.effectiveDate || undefined;
   const isActivated = Boolean(order.isActivated && firstRedeemedDate);
 
+  const explicitUpsizePrice = Math.max(0, Number(order.upsizePrice || 0));
+  const nameHintsUpsize = /upsize|加大分量/i.test(order.planName || '') || /upsize|加大分量/i.test(order.planNameZh || '');
+  const isUpsized =
+    order.isUpsized === false && explicitUpsizePrice <= 0
+      ? false
+      : Boolean(order.isUpsized || explicitUpsizePrice > 0 || nameHintsUpsize);
+  const basePrice =
+    order.basePrice !== undefined && Number(order.basePrice) > 0
+      ? Number(order.basePrice)
+      : order.price !== undefined && Number(order.price) > 0 && isUpsized && explicitUpsizePrice > 0 && Number(order.price) > explicitUpsizePrice
+      ? Number((Number(order.price) - explicitUpsizePrice).toFixed(2))
+      : order.basePrice;
+  const upsizePrice = isUpsized
+    ? explicitUpsizePrice > 0
+      ? explicitUpsizePrice
+      : basePrice && order.price && Number(order.price) > basePrice
+      ? Number((Number(order.price) - basePrice).toFixed(2))
+      : undefined
+    : 0;
+  const resolvedPrice =
+    isUpsized && basePrice && upsizePrice
+      ? Number((basePrice + upsizePrice).toFixed(2))
+      : order.price !== undefined
+      ? Number(order.price)
+      : basePrice;
+
   return {
     ...order,
     id: order.id || `pkg-${Date.now()}`,
@@ -52,6 +182,10 @@ export function normalizePackageOrder(order: MemberPackageOrder): MemberPackageO
     isActivated,
     adminConfirmed: order.adminConfirmed !== false,
     isBurned: Boolean(order.isBurned),
+    ...(basePrice !== undefined ? { basePrice } : {}),
+    ...(isUpsized ? { isUpsized: true } : order.isUpsized === false ? { isUpsized: false } : {}),
+    ...(upsizePrice !== undefined ? { upsizePrice } : {}),
+    ...(resolvedPrice !== undefined ? { price: resolvedPrice } : {}),
   };
 }
 
@@ -82,6 +216,9 @@ export function activePackageToOrder(pkg: NonNullable<MemberAccount['activePacka
     adminConfirmed: pkg.adminConfirmed !== false,
     adminConfirmedAt: pkg.adminConfirmedAt,
     deliverySlot: pkg.deliverySlot,
+    basePrice: pkg.basePrice,
+    isUpsized: pkg.isUpsized,
+    upsizePrice: pkg.upsizePrice,
     price: pkg.price,
     autoRevivedMeals: pkg.autoRevivedMeals,
     isBurned: Boolean(pkg.isBurned),
@@ -259,6 +396,9 @@ export function deriveActivePackageSummary(
       remainingMeals: totalRemaining,
       purchasedDate: primaryOrder.purchasedDate,
       expiryDate: primaryOrder.expiryDate,
+      basePrice: primaryOrder.basePrice,
+      isUpsized: primaryOrder.isUpsized,
+      upsizePrice: primaryOrder.upsizePrice,
       price: primaryOrder.price,
       validityDays: primaryOrder.validityDays,
       firstRedeemedDate: primaryOrder.firstRedeemedDate,
@@ -288,6 +428,9 @@ export function deriveActivePackageSummary(
       remainingMeals: pendingRemaining,
       purchasedDate: latestPending.purchasedDate,
       expiryDate: latestPending.expiryDate,
+      basePrice: latestPending.basePrice,
+      isUpsized: latestPending.isUpsized,
+      upsizePrice: latestPending.upsizePrice,
       price: latestPending.price,
       validityDays: latestPending.validityDays,
       firstRedeemedDate: latestPending.firstRedeemedDate,
@@ -314,6 +457,9 @@ export function deriveActivePackageSummary(
     remainingMeals: Math.max(0, latest.remainingMeals),
     purchasedDate: latest.purchasedDate,
     expiryDate: latest.expiryDate,
+    basePrice: latest.basePrice,
+    isUpsized: latest.isUpsized,
+    upsizePrice: latest.upsizePrice,
     price: latest.price,
     validityDays: latest.validityDays,
     firstRedeemedDate: latest.firstRedeemedDate,
@@ -437,6 +583,8 @@ export function deductMealsFromPackageOrdersFIFO(
       justActivated: needsActivation,
       effectiveDate: nextFirstDate,
       expiryDate: nextExpiry,
+      isUpsized: Boolean(order.isUpsized || (order.upsizePrice && order.upsizePrice > 0)),
+      upsizePrice: order.upsizePrice,
     });
 
     return {
@@ -557,7 +705,8 @@ export function confirmSpecificPackageOrder(
   member: MemberAccount,
   matchOrderIdOrNumber: string | undefined,
   overridePlan?: MealPlan,
-  suspendedDates: string[] = []
+  suspendedDates: string[] = [],
+  upsizeOverride?: { isUpsized: boolean; upsizePrice?: number }
 ): MemberAccount {
   const existingOrders = getMemberPackageOrders(member);
   const nowIso = new Date().toISOString();
@@ -582,25 +731,55 @@ export function confirmSpecificPackageOrder(
   if (targetIdx >= 0) {
     nextOrders = existingOrders.map((o, idx) => {
       if (idx !== targetIdx) return o;
+      const effectiveUpsized =
+        upsizeOverride !== undefined ? Boolean(upsizeOverride.isUpsized) : Boolean(o.isUpsized);
+
       if (overridePlan) {
         const planMeals = Number(overridePlan.mealsTotal || 20);
         const planValidity = Number(overridePlan.validityDays || getPlanValidityDays(overridePlan));
+        const basePrice = Number(overridePlan.totalPrice || o.basePrice || 398);
+        const upsizePrice = effectiveUpsized
+          ? Math.max(
+              0,
+              Number(
+                upsizeOverride?.upsizePrice ??
+                  o.upsizePrice ??
+                  overridePlan.upsizePrice ??
+                  planMeals * 5
+              )
+            )
+          : 0;
         return normalizePackageOrder({
           ...o,
           planId: overridePlan.id,
-          planName: overridePlan.title,
-          planNameZh: overridePlan.titleZh || overridePlan.title,
+          planName: formatPlanTitleWithUpsize(overridePlan.title, effectiveUpsized, 'en'),
+          planNameZh: formatPlanTitleWithUpsize(overridePlan.titleZh || overridePlan.title, effectiveUpsized, 'zh'),
           totalMeals: planMeals,
           remainingMeals: planMeals,
           validityDays: planValidity,
-          price: Number(overridePlan.totalPrice || o.price || 398),
+          basePrice,
+          isUpsized: effectiveUpsized,
+          upsizePrice,
+          price: Number((basePrice + upsizePrice).toFixed(2)),
           adminConfirmed: true,
           adminConfirmedAt: nowIso,
           isBurned: false,
         });
       }
+
+      // Preserve existing order details & apply upsizeOverride if admin adjusted it during confirmation
+      const basePrice = Number(o.basePrice || (o.isUpsized && o.upsizePrice && o.price ? o.price - o.upsizePrice : o.price) || 398);
+      const upsizePrice = effectiveUpsized
+        ? Math.max(0, Number(upsizeOverride?.upsizePrice ?? o.upsizePrice ?? o.totalMeals * 5))
+        : 0;
       return normalizePackageOrder({
         ...o,
+        planName: formatPlanTitleWithUpsize(o.planName, effectiveUpsized, 'en'),
+        planNameZh: formatPlanTitleWithUpsize(o.planNameZh || o.planName, effectiveUpsized, 'zh'),
+        basePrice,
+        isUpsized: effectiveUpsized,
+        upsizePrice,
+        price: Number((basePrice + upsizePrice).toFixed(2)),
         adminConfirmed: true,
         adminConfirmedAt: nowIso,
       });
@@ -608,12 +787,17 @@ export function confirmSpecificPackageOrder(
   } else if (overridePlan) {
     const planMeals = Number(overridePlan.mealsTotal || 20);
     const planValidity = Number(overridePlan.validityDays || getPlanValidityDays(overridePlan));
+    const effectiveUpsized = Boolean(upsizeOverride?.isUpsized);
+    const basePrice = Number(overridePlan.totalPrice || 398);
+    const upsizePrice = effectiveUpsized
+      ? Math.max(0, Number(upsizeOverride?.upsizePrice ?? overridePlan.upsizePrice ?? planMeals * 5))
+      : 0;
     const newOrder: MemberPackageOrder = {
       id: `pkg-${(matchOrderIdOrNumber || Date.now()).toString().replace(/[^a-zA-Z0-9_-]/g, '')}`,
       orderNumber: matchOrderIdOrNumber,
       planId: overridePlan.id,
-      planName: overridePlan.title,
-      planNameZh: overridePlan.titleZh || overridePlan.title,
+      planName: formatPlanTitleWithUpsize(overridePlan.title, effectiveUpsized, 'en'),
+      planNameZh: formatPlanTitleWithUpsize(overridePlan.titleZh || overridePlan.title, effectiveUpsized, 'zh'),
       totalMeals: planMeals,
       remainingMeals: planMeals,
       purchasedDate: getTodayStr(),
@@ -623,7 +807,10 @@ export function confirmSpecificPackageOrder(
       adminConfirmed: true,
       adminConfirmedAt: nowIso,
       deliverySlot: 'Lunch (10:00 AM – 2:00 PM)',
-      price: Number(overridePlan.totalPrice || 398),
+      basePrice,
+      isUpsized: effectiveUpsized,
+      upsizePrice,
+      price: Number((basePrice + upsizePrice).toFixed(2)),
       isBurned: false,
       createdAt: nowIso,
     };
@@ -637,6 +824,173 @@ export function confirmSpecificPackageOrder(
     updatedAt: nowIso,
     packageOrders: nextOrders,
     activePackage: deriveActivePackageSummary(nextOrders, member.activePackage, suspendedDates),
+  };
+}
+
+/**
+ * Applies or updates a Portion Upsize (e.g. RM 398 + RM 100 Upsize = Total RM 498)
+ * on a specific plan order of a member, keeping activePackage and creditsHistory synced.
+ */
+export function applyUpsizeToPackageOrder(
+  member: MemberAccount,
+  targetOrderId: string,
+  options: {
+    isUpsized: boolean;
+    basePrice: number;
+    upsizePrice: number;
+    note?: string;
+  },
+  suspendedDates: string[] = []
+): MemberAccount {
+  const existingOrders = getMemberPackageOrders(member);
+  if (existingOrders.length === 0) return member;
+
+  const nowIso = new Date().toISOString();
+  const todayStr = nowIso.split('T')[0];
+  const basePrice = Math.max(0, Number(options.basePrice || 0));
+  const upsizePrice = options.isUpsized ? Math.max(0, Number(options.upsizePrice || 0)) : 0;
+  const totalPrice = Number((basePrice + upsizePrice).toFixed(2));
+
+  let touchedOrder: MemberPackageOrder | undefined;
+  const updatedOrders = existingOrders.map((o) => {
+    if (o.id !== targetOrderId) return o;
+    const nextOrd = normalizePackageOrder({
+      ...o,
+      planName: formatPlanTitleWithUpsize(o.planName, options.isUpsized, 'en'),
+      planNameZh: formatPlanTitleWithUpsize(o.planNameZh || o.planName, options.isUpsized, 'zh'),
+      basePrice,
+      isUpsized: options.isUpsized,
+      upsizePrice,
+      price: totalPrice,
+    });
+    touchedOrder = nextOrd;
+    return nextOrd;
+  });
+
+  if (!touchedOrder) return member;
+
+  const refTag = touchedOrder.orderNumber ? `#${touchedOrder.orderNumber} ` : '';
+  const historyNote = options.isUpsized
+    ? `👑 Plan Upsized ${refTag}(${stripUpsizeLabelEn(touchedOrder.planName)}): Base RM ${basePrice.toFixed(2)} + Upsize RM ${upsizePrice.toFixed(2)} = Total RM ${totalPrice.toFixed(2)}${options.note ? ` · ${options.note}` : ''}`
+    : `Plan Upsize Removed ${refTag}(${stripUpsizeLabelEn(touchedOrder.planName)}): Standard Plan RM ${basePrice.toFixed(2)}${options.note ? ` · ${options.note}` : ''}`;
+
+  return {
+    ...member,
+    updatedAt: nowIso,
+    packageOrders: updatedOrders,
+    activePackage: deriveActivePackageSummary(updatedOrders, member.activePackage, suspendedDates),
+    creditsHistory: [
+      {
+        id: `cr-upsize-${Date.now()}`,
+        date: todayStr,
+        type: 'purchase',
+        amount: 0,
+        paymentAmount: options.isUpsized ? upsizePrice : 0,
+        note: historyNote,
+      },
+      ...(member.creditsHistory || []),
+    ],
+  };
+}
+
+/**
+ * Self-heals any member plan order whose original checkout Package Subscription record
+ * in `redemptions` carried Portion Upsize (e.g. totalAmount RM 498 on a RM 398 plan or
+ * "(Upsized Portion)" title) so legacy upsized purchases display accurately in both
+ * Back Office and Customer Portal.
+ */
+export function reconcileMemberUpsizeFromRedemptions(
+  member: MemberAccount,
+  redemptions: MealRedemption[],
+  packages: MealPlan[] = [],
+  suspendedDates: string[] = []
+): { member: MemberAccount; changed: boolean } {
+  const orders = getMemberPackageOrders(member);
+  if (orders.length === 0) return { member, changed: false };
+
+  const memberPhoneNorm = normalizeMalaysianPhone(member.phone || member.id || '');
+  const memberPkgSubs = (redemptions || []).filter((r) => {
+    if (r.orderType !== 'Package Subscription') return false;
+    const rPhoneNorm = normalizeMalaysianPhone(r.memberPhone || r.memberId || '');
+    return (
+      (member.id && r.memberId === member.id) ||
+      (memberPhoneNorm && rPhoneNorm && memberPhoneNorm === rPhoneNorm)
+    );
+  });
+
+  let changed = false;
+  const nextOrders = orders.map((ord) => {
+    // Never override an explicit admin decision (already upsized with upsizePrice, or explicitly turned off)
+    if (ord.isUpsized === true && Number(ord.upsizePrice || 0) > 0 && Number(ord.basePrice || 0) > 0) {
+      return ord;
+    }
+    if (ord.isUpsized === false) {
+      return ord;
+    }
+
+    const pricing = resolvePackageOrderPricing(ord, packages);
+    if (pricing.isUpsized && pricing.upsizePrice > 0) {
+      changed = true;
+      return normalizePackageOrder({
+        ...ord,
+        planName: formatPlanTitleWithUpsize(ord.planName, true, 'en'),
+        planNameZh: formatPlanTitleWithUpsize(ord.planNameZh || ord.planName, true, 'zh'),
+        basePrice: pricing.basePrice,
+        isUpsized: true,
+        upsizePrice: pricing.upsizePrice,
+        price: pricing.totalPrice,
+      });
+    }
+
+    // Check matching Package Subscription checkout record for upsize evidence
+    const matchedSub =
+      memberPkgSubs.find((s) => ord.orderNumber && s.orderNumber === ord.orderNumber) ||
+      (orders.length === 1 && memberPkgSubs.length > 0 ? memberPkgSubs[0] : undefined);
+
+    if (matchedSub) {
+      const subHasUpsizeLabel =
+        Boolean(matchedSub.isUpsized) ||
+        Number(matchedSub.upsizePrice || 0) > 0 ||
+        /upsize|加大分量/i.test(matchedSub.mealName || '') ||
+        /upsize|加大分量/i.test(matchedSub.itemsSummary || '') ||
+        /upsize|加大分量/i.test(matchedSub.dietaryNotes || '');
+      const subTotal = Number(matchedSub.totalAmount || 0);
+      const baseRef = pricing.basePrice || 398;
+      const subExceedsBase = subTotal > baseRef + 0.01;
+
+      if (subHasUpsizeLabel || subExceedsBase) {
+        const inferredUpsize =
+          Number(matchedSub.upsizePrice || 0) > 0
+            ? Number(matchedSub.upsizePrice)
+            : subExceedsBase
+            ? Number((subTotal - baseRef).toFixed(2))
+            : pricing.defaultUpsizePrice;
+        const inferredTotal = Number((baseRef + inferredUpsize).toFixed(2));
+        changed = true;
+        return normalizePackageOrder({
+          ...ord,
+          planName: formatPlanTitleWithUpsize(ord.planName, true, 'en'),
+          planNameZh: formatPlanTitleWithUpsize(ord.planNameZh || ord.planName, true, 'zh'),
+          basePrice: baseRef,
+          isUpsized: true,
+          upsizePrice: inferredUpsize,
+          price: inferredTotal,
+        });
+      }
+    }
+
+    return ord;
+  });
+
+  if (!changed) return { member, changed: false };
+
+  return {
+    changed: true,
+    member: {
+      ...member,
+      packageOrders: nextOrders,
+      activePackage: deriveActivePackageSummary(nextOrders, member.activePackage, suspendedDates),
+    },
   };
 }
 

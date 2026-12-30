@@ -66,6 +66,7 @@ import {
 import {
   getMemberPackageOrders,
   getPackageOrderStatus,
+  resolvePackageOrderPricing,
 } from '../utils/packageOrders';
 import {
   getEffectivePackageExpiry,
@@ -2410,6 +2411,19 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
                         : '暂无生效配套'}
                     </p>
                     {activePkg && (() => {
+                      const activePricing = resolvePackageOrderPricing(
+                        {
+                          planId: activePkg.planId,
+                          planName: activePkg.planName,
+                          planNameZh: activePkg.planNameZh,
+                          totalMeals: activePkg.totalMeals,
+                          basePrice: activePkg.basePrice,
+                          isUpsized: activePkg.isUpsized,
+                          upsizePrice: activePkg.upsizePrice,
+                          price: activePkg.price,
+                        },
+                        packages
+                      );
                       const isPendingAdminConfirmation = activePkg.adminConfirmed === false;
                       const expInfo = getEffectivePackageExpiry(activePkg, siteSettings.disabledDeliveryDates || []);
                       const vDays = expInfo.validityDays || getPlanValidityDays(activePkg.planId);
@@ -2419,6 +2433,28 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
 
                       return (
                         <div className="mt-1 space-y-1">
+                          {/* Plan Price & Portion Upsize Breakdown Pill */}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {activePricing.isUpsized ? (
+                              <>
+                                <span className="text-[10px] bg-gradient-to-r from-amber-400 to-orange-400 text-stone-950 font-black px-2 py-0.5 rounded-full shadow-2xs inline-flex items-center gap-1">
+                                  <span>🔥 {language === 'en' ? 'UPSIZED PORTION' : '加大分量版'}</span>
+                                  <span>(+RM {activePricing.upsizePrice.toFixed(0)})</span>
+                                </span>
+                                <span className="text-[10px] bg-amber-500/20 text-amber-200 border border-amber-400/40 font-extrabold px-2 py-0.5 rounded-md font-mono">
+                                  {language === 'en'
+                                    ? `RM ${activePricing.basePrice.toFixed(0)} + RM ${activePricing.upsizePrice.toFixed(0)} Upsize = Total RM ${activePricing.totalPrice.toFixed(0)}`
+                                    : `原配套 RM ${activePricing.basePrice.toFixed(0)} + 加大 RM ${activePricing.upsizePrice.toFixed(0)} = 总计 RM ${activePricing.totalPrice.toFixed(0)}`}
+                                </span>
+                              </>
+                            ) : activePricing.totalPrice > 0 ? (
+                              <span className="text-[10px] bg-stone-700/80 text-stone-200 border border-stone-600/80 font-bold px-2 py-0.5 rounded-md font-mono">
+                                {language === 'en'
+                                  ? `Plan Total: RM ${activePricing.totalPrice.toFixed(0)}`
+                                  : `配套金额: RM ${activePricing.totalPrice.toFixed(0)}`}
+                              </span>
+                            ) : null}
+                          </div>
                           {isPendingAdminConfirmation ? (
                             <>
                               <div className="flex flex-wrap items-center gap-1.5">
@@ -2773,30 +2809,46 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
                       </div>
                     )}
 
-                    {/* Separate Plan Orders Breakdown (Shown whenever customer has multiple plan orders) */}
+                    {/* Separate Plan Orders Breakdown (Shown when multiple plans OR when any plan order is upsized) */}
                     {(() => {
                       const portalOrders = getMemberPackageOrders(effectiveMember);
-                      if (portalOrders.length <= 1) return null;
+                      const hasAnyUpsized = portalOrders.some(
+                        (o) => resolvePackageOrderPricing(o, packages).isUpsized
+                      );
+                      if (portalOrders.length === 0 || (portalOrders.length <= 1 && !hasAnyUpsized)) {
+                        return null;
+                      }
                       const suspendedDates = siteSettings?.disabledDeliveryDates || [];
                       return (
                         <div className="p-4 rounded-2xl bg-white border border-stone-200 shadow-2xs space-y-2.5">
-                          <div className="flex items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="text-xs font-extrabold text-stone-900 flex items-center gap-1.5">
                               <PackageCheck className="w-4 h-4 text-emerald-700" />
                               <span>
-                                {language === 'en'
-                                  ? `Your Separate Plan Orders (${portalOrders.length} Purchases · Used in Order)`
-                                  : `您的分单配套余额（共 ${portalOrders.length} 笔 · 按先后顺序扣餐）`}
+                                {portalOrders.length > 1
+                                  ? language === 'en'
+                                    ? `Your Separate Plan Orders (${portalOrders.length} Purchases · Used in Order)`
+                                    : `您的分单配套余额（共 ${portalOrders.length} 笔 · 按先后顺序扣餐）`
+                                  : language === 'en'
+                                  ? 'Your Subscribed Plan Order & Upsize Summary'
+                                  : '您的当前订阅配套与加大分量详情'}
                               </span>
                             </span>
-                            <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
-                              {language === 'en' ? 'Oldest Plan Consumed First' : '旧配套优先扣餐'}
-                            </span>
+                            {portalOrders.length > 1 ? (
+                              <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
+                                {language === 'en' ? 'Oldest Plan Consumed First' : '旧配套优先扣餐'}
+                              </span>
+                            ) : (
+                              <span className="text-[10px] font-extrabold text-amber-900 bg-amber-100 px-2 py-0.5 rounded-full border border-amber-300">
+                                🔥 {language === 'en' ? 'Upsized Portion Active' : '已升级加大分量'}
+                              </span>
+                            )}
                           </div>
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div className={`grid grid-cols-1 ${portalOrders.length > 1 ? 'sm:grid-cols-2' : ''} gap-2.5`}>
                             {portalOrders.map((ord, idx) => {
                               const st = getPackageOrderStatus(ord, suspendedDates);
                               const eff = ord.effectiveDate || ord.firstRedeemedDate;
+                              const ordPricing = resolvePackageOrderPricing(ord, packages);
                               return (
                                 <div
                                   key={ord.id}
@@ -2810,9 +2862,32 @@ export const MemberPortalModal: React.FC<MemberPortalModalProps> = ({
                                       : 'bg-stone-50 border-stone-200 opacity-75'
                                   }`}
                                 >
-                                  <div className="min-w-0 space-y-0.5">
-                                    <div className="font-bold text-stone-900 truncate">
-                                      #{idx + 1} · {language === 'en' ? ord.planName : ord.planNameZh || ord.planName}
+                                  <div className="min-w-0 space-y-1">
+                                    <div className="font-bold text-stone-900 flex flex-wrap items-center gap-1.5">
+                                      <span className="truncate">
+                                        #{idx + 1} · {language === 'en' ? ord.planName : ord.planNameZh || ord.planName}
+                                      </span>
+                                      {ordPricing.isUpsized && (
+                                        <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-amber-400 text-stone-950 shrink-0">
+                                          🔥 {language === 'en' ? 'UPSIZED' : '加大分量'}
+                                        </span>
+                                      )}
+                                    </div>
+                                    {/* Pricing Breakdown */}
+                                    <div className="text-[10px] font-mono font-bold">
+                                      {ordPricing.isUpsized ? (
+                                        <span className="inline-block bg-amber-100/90 text-amber-950 border border-amber-300 px-2 py-0.5 rounded-md">
+                                          {language === 'en'
+                                            ? `RM ${ordPricing.basePrice.toFixed(0)} + RM ${ordPricing.upsizePrice.toFixed(0)} Upsize = Total RM ${ordPricing.totalPrice.toFixed(0)}`
+                                            : `基础 RM ${ordPricing.basePrice.toFixed(0)} + 加大 RM ${ordPricing.upsizePrice.toFixed(0)} = 总额 RM ${ordPricing.totalPrice.toFixed(0)}`}
+                                        </span>
+                                      ) : (
+                                        <span className="text-stone-600">
+                                          {language === 'en'
+                                            ? `Plan Total: RM ${ordPricing.totalPrice.toFixed(0)}`
+                                            : `配套总额: RM ${ordPricing.totalPrice.toFixed(0)}`}
+                                        </span>
+                                      )}
                                     </div>
                                     <div className="text-[10px] text-stone-600">
                                       {language === 'en' ? 'Purchased' : '购买日'}: <strong>{ord.purchasedDate}</strong> ·{' '}

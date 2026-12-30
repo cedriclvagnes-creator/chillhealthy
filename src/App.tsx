@@ -59,6 +59,8 @@ import {
   getMemberMaxDailyRedeemableMeals,
   deriveActivePackageSummary,
   sortPackageOrdersFIFO,
+  formatPlanTitleWithUpsize,
+  reconcileMemberUpsizeFromRedemptions,
 } from './utils/packageOrders';
 import { synchronizeMalaysiaWeekdayBankHolidays } from './utils/malaysiaHolidays';
 import { normalizeMalaysianPhone } from './utils/malaysiaPhone';
@@ -1308,6 +1310,44 @@ export default function App() {
     }
   }, [siteSettings.disabledDeliveryDates]);
 
+  // One-time non-destructive reconciliation: restore Portion Upsize metadata (e.g. RM398 + RM100 = RM498)
+  // for any member whose recorded plan price or checkout Package Subscription order indicates an upsize.
+  useEffect(() => {
+    if (!members || members.length === 0) return;
+    const suspended = siteSettings.disabledDeliveryDates || [];
+    let anyChanged = false;
+    const updatedMembersList = members.map((m) => {
+      const res = reconcileMemberUpsizeFromRedemptions(m, redemptions, packages, suspended);
+      if (res.changed) {
+        anyChanged = true;
+        return {
+          ...res.member,
+          updatedAt: new Date().toISOString(),
+        };
+      }
+      return m;
+    });
+
+    if (anyChanged) {
+      setMembers(updatedMembersList);
+      try {
+        localStorage.setItem('chillhealthy_members', JSON.stringify(updatedMembersList));
+      } catch {}
+      if (currentMember) {
+        const updatedCur = updatedMembersList.find((m) =>
+          doesMemberMatchLoginInput(m, currentMember.phone || currentMember.id)
+        );
+        if (updatedCur) {
+          setCurrentMember(updatedCur);
+          try {
+            localStorage.setItem('chillhealthy_current_member', JSON.stringify(updatedCur));
+          } catch {}
+        }
+      }
+      void pushSyncStore({ members: updatedMembersList });
+    }
+  }, [members, redemptions, packages]);
+
   // Private Admin Route & Back Office / Kitchen / Portal Detection
   useEffect(() => {
     const checkAdminRoute = () => {
@@ -1668,6 +1708,7 @@ export default function App() {
       adminConfirmed: isAdminOverride ? true : redemptionData.adminConfirmed,
       packageOrderId: primaryAlloc?.orderId,
       packageOrderNumber: primaryAlloc?.orderNumber,
+      isUpsized: Boolean(primaryAlloc?.isUpsized || redemptionData.isUpsized),
       createdAt: nowIso,
       recipeStandard: redemptionData.recipeStandard || 'Standard Chef Recipe',
     };
@@ -1964,7 +2005,32 @@ export default function App() {
       ) || packages[0];
     const planQty = Math.max(1, Number(planItem.quantity || 1));
     const totalMealsToAdd = (planItem.planDetails?.mealsTotal || pkg.mealsTotal || 20) * planQty;
-    const planPrice = (planItem.price || planItem.planDetails?.basePrice || pkg.totalPrice || 0) * planQty;
+    const isPlanUpsized = Boolean(
+      planItem.planDetails?.isUpsized ||
+        /upsize|加大分量/i.test(planItem.title || '') ||
+        /upsize|加大分量/i.test(planItem.notes || '')
+    );
+    const unitBasePrice = Number(planItem.planDetails?.basePrice || pkg.totalPrice || 0);
+    const unitUpsizePrice = isPlanUpsized
+      ? Number(
+          planItem.planDetails?.upsizeCost ||
+            pkg.upsizePrice ||
+            Math.max(0, Number(planItem.price || 0) - unitBasePrice) ||
+            (planItem.planDetails?.mealsTotal || pkg.mealsTotal || 20) * 5
+        )
+      : 0;
+    const totalBasePrice = Number((unitBasePrice * planQty).toFixed(2));
+    const totalUpsizePrice = isPlanUpsized ? Number((unitUpsizePrice * planQty).toFixed(2)) : 0;
+    const planPrice = Number(
+      (
+        (planItem.price ? Number(planItem.price) * planQty : totalBasePrice + totalUpsizePrice)
+      ).toFixed(2)
+    );
+    const resolvedPlanName = formatPlanTitleWithUpsize(pkg.title, isPlanUpsized, 'en');
+    const resolvedPlanNameZh = formatPlanTitleWithUpsize(pkg.titleZh || pkg.title, isPlanUpsized, 'zh');
+    const upsizeHistorySuffix = isPlanUpsized
+      ? ` · Portion Upsized (Base RM ${totalBasePrice.toFixed(2)} + Upsize RM ${totalUpsizePrice.toFixed(2)} = Total RM ${planPrice.toFixed(2)})`
+      : ` · RM ${planPrice.toFixed(2)}`;
     const normCustomerPhone = normalizeMalaysianPhone(customer.phone) || customer.phone.replace(/\D/g, '');
 
     // Check if account already exists by phone or currentMember
@@ -2015,10 +2081,11 @@ export default function App() {
           date: today,
           type: 'purchase',
           amount: totalMealsToAdd,
+          paymentAmount: planPrice,
           note:
             existingUnburned > 0
-              ? `New separate plan order #${customer.orderNumber || 'NEW'}: ${pkg.title} (${newPlanOrderTotal}/${newPlanOrderTotal} meals · kept separate from ${existingUnburned} balance on prior plan · ${planValidity} Mon-Fri weekdays validity upon 1st redemption of this plan)`
-              : `Ordered package: ${pkg.title} (${totalMealsToAdd} meals · ${planValidity} Mon-Fri weekdays validity)`,
+              ? `New separate plan order #${customer.orderNumber || 'NEW'}: ${resolvedPlanName} (${newPlanOrderTotal}/${newPlanOrderTotal} meals${upsizeHistorySuffix} · kept separate from ${existingUnburned} balance on prior plan · ${planValidity} Mon-Fri weekdays validity upon 1st redemption of this plan)`
+              : `Ordered package: ${resolvedPlanName} (${totalMealsToAdd} meals${upsizeHistorySuffix} · ${planValidity} Mon-Fri weekdays validity)`,
         },
       ];
 
@@ -2071,8 +2138,8 @@ export default function App() {
           id: `pkg-${(customer.orderNumber || Date.now()).toString().replace(/[^a-zA-Z0-9_-]/g, '')}`,
           orderNumber: customer.orderNumber,
           planId: pkg.id,
-          planName: pkg.title,
-          planNameZh: pkg.titleZh,
+          planName: resolvedPlanName,
+          planNameZh: resolvedPlanNameZh,
           totalMeals: newPlanOrderTotal,
           remainingMeals: newPlanOrderTotal,
           purchasedDate: today,
@@ -2085,6 +2152,9 @@ export default function App() {
           deliverySlot: customer.deliverySlot,
           autoRevivedMeals: autoRevivedCount > 0 ? autoRevivedCount : undefined,
           isBurned: false,
+          basePrice: totalBasePrice,
+          isUpsized: isPlanUpsized,
+          upsizePrice: totalUpsizePrice,
           price: planPrice,
           createdAt: nowIso,
         },
@@ -2096,8 +2166,8 @@ export default function App() {
         id: `pkg-${(customer.orderNumber || Date.now()).toString().replace(/[^a-zA-Z0-9_-]/g, '')}`,
         orderNumber: customer.orderNumber,
         planId: pkg.id,
-        planName: pkg.title,
-        planNameZh: pkg.titleZh,
+        planName: resolvedPlanName,
+        planNameZh: resolvedPlanNameZh,
         totalMeals: totalMealsToAdd,
         remainingMeals: totalMealsToAdd,
         purchasedDate: today,
@@ -2109,6 +2179,9 @@ export default function App() {
         adminConfirmed: false,
         deliverySlot: customer.deliverySlot,
         isBurned: false,
+        basePrice: totalBasePrice,
+        isUpsized: isPlanUpsized,
+        upsizePrice: totalUpsizePrice,
         price: planPrice,
         createdAt: nowIso,
       };
@@ -2139,7 +2212,8 @@ export default function App() {
             date: today,
             type: 'purchase',
             amount: totalMealsToAdd,
-            note: `Online purchase: ${pkg.title} (${totalMealsToAdd} meals · ${planValidity} Mon-Fri weekdays validity)`,
+            paymentAmount: planPrice,
+            note: `Online purchase: ${resolvedPlanName} (${totalMealsToAdd} meals${upsizeHistorySuffix} · ${planValidity} Mon-Fri weekdays validity)`,
           },
         ],
       };
